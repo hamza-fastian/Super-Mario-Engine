@@ -85,7 +85,6 @@ start:
         mov     ax, 4C00h
         int     21h
 
-
 ; =====================================================================
 ; MODULE 2 - TEST SCREEN
 ; =====================================================================
@@ -853,36 +852,6 @@ WaitRetrace:
         jz      .wait_start
         pop     dx
         pop     ax
-; ------------------------------------------
-; WaitTick - waits for the next BIOS timer tick (once per frame),
-; then for the start of vertical retrace so the copy does not tear.
-; ------------------------------------------
-WaitTick:
-        push ax
-        push dx
-        push es
-
-        mov ax, 0040h
-        mov es, ax
-.wait_tick:
-        mov ax, [es:006Ch]
-        cmp ax, [last_tick]
-        je .wait_tick
-        mov [last_tick], ax
-
-        mov dx, 03DAh
-.wait_end:
-        in al, dx
-        test al, 8
-        jnz .wait_end
-.wait_start:
-        in al, dx
-        test al, 8
-        jz .wait_start
-
-        pop es
-        pop dx
-        pop ax
         ret
 
 
@@ -1201,32 +1170,6 @@ Int9Handler:
         pop     ds
         pop     bx
         pop     ax
-Int9Handler:
-        push ax
-        push bx
-
-        in al, 60h
-        mov ah, al
-        and al, 7Fh
-        xor bx, bx
-        mov bl, al                      ; scan code without the break bit
-        mov al, ah
-        shr al, 7
-        xor al, 1                       ; 1 = pressed, 0 = released
-        mov [cs:key_state+bx], al
-
-        in al, 61h                      ; acknowledge keyboard
-        mov ah, al
-        or al, 80h
-        out 61h, al
-        mov al, ah
-        out 61h, al
-
-        mov al, 20h                     ; end of interrupt
-        out 20h, al
-
-        pop bx
-        pop ax
         iret
 
 
