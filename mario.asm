@@ -1,9 +1,5 @@
 ; =====================================================================
-<<<<<<< HEAD
-; MARIO.COM - Modules ONE to SEVEN
-=======
-; MARIO.COM - Modules 1 to 6
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
+; MARIO.COM - Modules ONE to EIGHT
 ; Build:  nasm -f bin mario.asm -o MARIO.COM
 ; Keys:   Left/Right (or A/D) move Mario, ESC quits
 ; =====================================================================
@@ -36,12 +32,9 @@ SC_A            equ     1Eh
 SC_D            equ     20h
 SC_LEFT         equ     4Bh
 SC_RIGHT        equ     4Dh
-<<<<<<< HEAD
 SC_LSHIFT       equ     2Ah
 SC_RSHIFT       equ     36h
 TICKS_PER_SEC   equ     18
-=======
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
 
 HERO_START_X    equ     32
 HERO_START_Y    equ     144
@@ -82,19 +75,11 @@ start:
         xor     ah, ah
         int     16h
 
-<<<<<<< HEAD
         call InstallKeyboard
         call InstallTimer
         call GameLoop
         call RestoreTimer
         call RestoreKeyboard
-=======
-        ; Game loop (Modules 5 and 6)
-        call    InstallKeyboard
-        call    GameLoop
-        call    RestoreKeyboard
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
-
         mov     ax, 0003h
         int     10h
         mov     ax, 4C00h
@@ -847,7 +832,6 @@ Present:
         ret
 
 
-<<<<<<< HEAD
 WaitFrame:
 .wait:
         cmp     byte [frame_ready], 0
@@ -869,7 +853,6 @@ WaitRetrace:
         jz      .wait_start
         pop     dx
         pop     ax
-=======
 ; ------------------------------------------
 ; WaitTick - waits for the next BIOS timer tick (once per frame),
 ; then for the start of vertical retrace so the copy does not tear.
@@ -900,7 +883,6 @@ WaitTick:
         pop es
         pop dx
         pop ax
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
         ret
 
 
@@ -1077,16 +1059,6 @@ UpdateInput:
 ; GameLoop - one iteration per timer tick
 ; ------------------------------------------
 GameLoop:
-<<<<<<< HEAD
-=======
-        push es
-        mov ax, 0040h
-        mov es, ax
-        mov ax, [es:006Ch]
-        pop es
-        mov [last_tick], ax
-
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
 .frame:
         call UpdateInput
         call UpdateCamera
@@ -1094,12 +1066,8 @@ GameLoop:
         call DrawMap
         call DrawEntities
         call DrawHero
-<<<<<<< HEAD
         call WaitFrame
         call WaitRetrace
-=======
-        call WaitTick
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
         call Present
         cmp byte [key_state+SC_ESC], 0
         je .frame
@@ -1146,8 +1114,6 @@ RestoreKeyboard:
         pop dx
         pop ax
         ret
-
-<<<<<<< HEAD
 InstallTimer:
         push    ax
         push    bx
@@ -1235,7 +1201,6 @@ Int9Handler:
         pop     ds
         pop     bx
         pop     ax
-=======
 Int9Handler:
         push ax
         push bx
@@ -1262,7 +1227,6 @@ Int9Handler:
 
         pop bx
         pop ax
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
         iret
 
 
@@ -1297,15 +1261,12 @@ anim_cnt        db 0
 old_int9_off    dw 0
 old_int9_seg    dw 0
 key_state       times 128 db 0
-<<<<<<< HEAD
 ; --- timer / clock (Module 8)
 old_int8_vec    dw 0, 0
 tick_counter    dw 0
 sub_tick        dw 0
 game_seconds    dw 300
 frame_ready     db 0
-=======
->>>>>>> cf47ed13b9e4a20b346a7001a771b8eb012b190d
 
 ; One VGA colour for each tile code (0 to 12)
 tile_colors:
