@@ -1,5 +1,5 @@
 ; =====================================================================
-; MARIO.COM - Modules 1 to 10
+; MARIO.COM - Modules 1 to 12
 ; Build:  nasm -f bin mario.asm -o MARIO.COM
 ; Keys:   Left/Right move, Left Shift runs, Space jumps, ESC quits
 ; =====================================================================
@@ -68,6 +68,49 @@ FP_JUMP_START   equ     0FA80h          ; -5.5 px/frame
 FP_JUMP_CUTOFF  equ     0FE00h          ; -2.0 px/frame
 FP_MAX_FALL     equ     0400h           ; 4.0 px/frame
 FP_STOMP_BOUNCE equ     0FD00h          ; -3.0 px/frame
+
+; Module 11/12 additions
+FP_STOMP_BOUNCE_HI equ  0FB00h          ; -5.0 px/frame (Space held)
+FP_GOOMBA_SPEED equ     0080h           ; 0.5 px/frame
+FP_KOOPA_SPEED  equ     00C0h           ; 0.75 px/frame
+FP_SHELL_SPEED  equ     0300h           ; 3.0 px/frame
+
+FLAT_FRAMES     equ     18              ; flat Goomba stays about 1 s
+KICK_GRACE      equ     8               ; frames a kicked shell ignores Mario
+INVULN_FRAMES   equ     36              ; about 2 s after being hurt
+
+; Enemy record (10 words)
+ENEMY_COUNT     equ     6
+ENEMY_SIZE      equ     20
+E_TYPE          equ     0
+E_STATE         equ     2
+E_X             equ     4               ; world X in pixels
+E_Y             equ     6               ; 8.8 fixed point
+E_VY            equ     8               ; 8.8 fixed point
+E_SPEED         equ     10              ; 8.8 fixed point
+E_DIR           equ     12              ; 1 = right, -1 = left
+E_TIMER         equ     14
+E_GRACE         equ     16
+E_XFRAC         equ     18
+
+ET_GOOMBA       equ     0
+ET_KOOPA        equ     1
+
+ES_WAIT         equ     0
+ES_WALK         equ     1
+ES_FLAT         equ     2
+ES_SHELL        equ     3
+ES_SLIDE        equ     4
+ES_GONE         equ     5
+
+; Mushroom record (5 words)
+MUSH_COUNT      equ     2
+MUSH_SIZE       equ     10
+M_ACTIVE        equ     0
+M_X             equ     2
+M_Y             equ     4
+M_VY            equ     6
+M_DIR           equ     8
 
 start:
         cli
@@ -396,9 +439,9 @@ ResetLevelState:
         mov     word [game_clock], 300
         mov     byte [sec_ticks], 0
 
-        ; Mario position in 8.8 fixed-point (whole pixels << 8)
+        ; Mario position: X is 12.4 (pixels << 4), Y is 8.8 (pixels << 8)
         mov     ax, HERO_START_X
-        shl     ax, 8
+        shl     ax, 4
         mov     [hero_x], ax
 
         mov     ax, HERO_START_Y
@@ -417,6 +460,8 @@ ResetLevelState:
         mov     byte [hero_dead], 0
         mov     byte [level_won], 0
         mov     byte [space_was_down], 0
+        call    ResetEnemies
+        call    ResetMushrooms
 
         pop     ax
         ret
@@ -941,7 +986,7 @@ Present:
 ; UpdateCamera
 ; Purpose: Scrolls camera right when Mario passes screen X = 160,
 ;          clamped to 0..640, never scrolling left.
-; Inputs: hero_x (8.8), camera_x
+; Inputs: hero_x (12.4), camera_x
 ; Outputs: camera_x updated
 ; Registers changed: None
 ; ------------------------------------------
@@ -949,13 +994,13 @@ UpdateCamera:
         push ax
 
         mov ax, [hero_x]
-        sar ax, 8                       ; whole-pixel world X
+        sar ax, 4                       ; whole-pixel world X
         sub ax, [camera_x]              ; screen_x
         cmp ax, CAM_FOLLOW_X
         jbe .done                       ; not past 160 yet
 
         mov ax, [hero_x]
-        sar ax, 8
+        sar ax, 4
         sub ax, CAM_FOLLOW_X            ; camera that puts Mario at 160
         cmp ax, CAM_MAX_X
         jbe .clamped
@@ -1096,9 +1141,9 @@ DrawHero:
 
 .pose_done:
         mov bx, [hero_y]
-        sar bx, 8                       ; whole-pixel Y
+        shr bx, 8                       ; whole-pixel Y
         mov dx, [hero_x]
-        sar dx, 8                       ; whole-pixel X
+        sar dx, 4                       ; whole-pixel X
 
         push cx
         push ax
@@ -1409,7 +1454,7 @@ UpdateCollision:
         ; Record previous frame's foot Y for stomp check (Section 5.6)
         call    GetHeroHeight
         mov     bx, [hero_y]
-        sar     bx, 8
+        shr     bx, 8
         add     bx, ax
         dec     bx
         mov     [prev_feet_y], bx
@@ -1417,15 +1462,16 @@ UpdateCollision:
         ; =============================================================
         ; STEP 1: HORIZONTAL AXIS MOVEMENT & TILE COLLISION
         ; =============================================================
-        mov     ax, [hero_x]
-        add     ax, [hero_vx]
+        mov     ax, [hero_vx]
+        sar     ax, 4                   ; 8.8 speed -> 12.4 position units
+        add     ax, [hero_x]
         mov     [hero_x], ax
 
-        sar     ax, 8
+        sar     ax, 4
         cmp     ax, [camera_x]
         jge     .check_level_right
         mov     ax, [camera_x]
-        shl     ax, 8
+        shl     ax, 4
         mov     [hero_x], ax
         mov     word [hero_vx], 0
         jmp     .horiz_finished
@@ -1434,7 +1480,7 @@ UpdateCollision:
         cmp     ax, LEVEL_W_PX - TILE_SIZE
         jle     .check_horizontal_tiles
         mov     ax, LEVEL_W_PX - TILE_SIZE
-        shl     ax, 8
+        shl     ax, 4
         mov     [hero_x], ax
         mov     word [hero_vx], 0
         jmp     .horiz_finished
@@ -1447,11 +1493,11 @@ UpdateCollision:
 
 .moving_right:
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 13
 
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, 2
         push    dx
         push    cx
@@ -1462,7 +1508,7 @@ UpdateCollision:
 
         call    GetHeroHeight
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, ax
         sub     dx, 2
         push    dx
@@ -1477,18 +1523,18 @@ UpdateCollision:
         mov     ax, cx
         and     ax, 0FFF0h
         sub     ax, 14
-        shl     ax, 8
+        shl     ax, 4
         mov     [hero_x], ax
         mov     word [hero_vx], 0
         jmp     .horiz_finished
 
 .moving_left:
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 2
 
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, 2
         push    dx
         push    cx
@@ -1499,7 +1545,7 @@ UpdateCollision:
 
         call    GetHeroHeight
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, ax
         sub     dx, 2
         push    dx
@@ -1515,7 +1561,7 @@ UpdateCollision:
         and     ax, 0FFF0h
         add     ax, TILE_SIZE
         sub     ax, 2
-        shl     ax, 8
+        shl     ax, 4
         mov     [hero_x], ax
         mov     word [hero_vx], 0
 
@@ -1530,7 +1576,7 @@ UpdateCollision:
         ; Pit death check using feet Y >= LEVEL_H_PX (192)
         call    GetHeroHeight
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, ax
         cmp     dx, LEVEL_H_PX
         jge     near .pit_death
@@ -1542,11 +1588,11 @@ UpdateCollision:
         mov     byte [on_ground], 0
         call    GetHeroHeight
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, ax
 
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 3
         push    dx
         push    cx
@@ -1556,7 +1602,7 @@ UpdateCollision:
         jc      .landed_on_tile
 
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 12
         push    dx
         push    cx
@@ -1581,10 +1627,10 @@ UpdateCollision:
 
 .rising_head_check:
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
 
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 3
         push    dx
         push    cx
@@ -1594,7 +1640,7 @@ UpdateCollision:
         jc      .hit_ceiling
 
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 12
         push    dx
         push    cx
@@ -1633,13 +1679,13 @@ UpdateCollision:
 
 .check_flag:
         mov     cx, [hero_x]
-        sar     cx, 8
+        sar     cx, 4
         add     cx, 8
 
         call    GetHeroHeight
         shr     ax, 1
         mov     dx, [hero_y]
-        sar     dx, 8
+        shr     dx, 8
         add     dx, ax
 
         push    dx
@@ -1740,6 +1786,1098 @@ CheckStompOrHurt:
         ret
 
 
+; =====================================================================
+; MODULE 11 - ENEMIES AND SHELLS
+; =====================================================================
+
+; ------------------------------------------
+; GetHeroX
+; Purpose: Returns Mario's whole-pixel world X.
+; Inputs: hero_x
+; Outputs: AX = world X
+; Registers changed: AX
+; ------------------------------------------
+GetHeroX:
+        mov     ax, [hero_x]
+        shr     ax, 4
+        ret
+
+
+; ------------------------------------------
+; GetHeroY
+; Purpose: Returns Mario's whole-pixel Y (top of sprite).
+; Inputs: hero_y
+; Outputs: AX = Y
+; Registers changed: AX
+; ------------------------------------------
+GetHeroY:
+        mov     ax, [hero_y]
+        shr     ax, 8
+        ret
+
+
+; ------------------------------------------
+; AddScore
+; Purpose: Adds points to the 32-bit score (ADD/ADC), clamped to 999999.
+;          Small version for Modules 11 and 12; Module 13 extends it.
+; Inputs: [BP+4] = points
+; Outputs: score_lo, score_hi
+; Registers changed: None
+; ------------------------------------------
+AddScore:
+        push    bp
+        mov     bp, sp
+        push    ax
+
+        mov     ax, [bp+4]
+        add     [score_lo], ax
+        adc     word [score_hi], 0
+        cmp     word [score_hi], 0Fh
+        jb      .done
+        ja      .clamp
+        cmp     word [score_lo], 423Fh
+        jbe     .done
+.clamp:
+        mov     word [score_hi], 0Fh
+        mov     word [score_lo], 423Fh
+.done:
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; AddLife
+; Purpose: Adds one life (never above 99).
+; Inputs: lives
+; Outputs: lives
+; Registers changed: None
+; ------------------------------------------
+AddLife:
+        cmp     byte [lives], 99
+        jae     .done
+        inc     byte [lives]
+.done:
+        ret
+
+
+; ------------------------------------------
+; ResetEnemies
+; Purpose: Fills the enemy table from enemy_init (all enemies waiting).
+; Inputs: enemy_init
+; Outputs: enemy_table
+; Registers changed: None
+; ------------------------------------------
+ResetEnemies:
+        push    ax
+        push    bx
+        push    cx
+        push    si
+        push    di
+
+        cld
+        mov     si, enemy_init
+        mov     di, enemy_table
+        mov     cx, ENEMY_COUNT
+.next:
+        lodsw
+        mov     [di+E_TYPE], ax
+        mov     bx, FP_GOOMBA_SPEED
+        cmp     ax, ET_KOOPA
+        jne     .speed_ready
+        mov     bx, FP_KOOPA_SPEED
+.speed_ready:
+        mov     [di+E_SPEED], bx
+        lodsw
+        mov     [di+E_X], ax
+        lodsw
+        shl     ax, 8
+        mov     [di+E_Y], ax
+        mov     word [di+E_STATE], ES_WAIT
+        mov     word [di+E_VY], 0
+        mov     word [di+E_DIR], -1
+        mov     word [di+E_TIMER], 0
+        mov     word [di+E_GRACE], 0
+        mov     word [di+E_XFRAC], 0
+        add     di, ENEMY_SIZE
+        loop    .next
+
+        pop     di
+        pop     si
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; TryStepX
+; Purpose: Moves an entity one pixel sideways unless a wall or the level
+;          edge is in the way.
+; Inputs: [BP+4] = address of X word, [BP+6] = direction (1 or -1),
+;         [BP+8] = Y in pixels
+; Outputs: AL = 1 if moved, 0 if blocked
+; Registers changed: AL
+; ------------------------------------------
+TryStepX:
+        push    bp
+        mov     bp, sp
+        push    bx
+        push    cx
+        push    dx
+
+        mov     bx, [bp+4]
+        mov     dx, [bp+6]
+        mov     ax, [bx]
+        add     ax, dx                  ; new X
+        cmp     ax, 0
+        jl      .blocked
+        cmp     ax, LEVEL_W_PX - TILE_SIZE
+        jg      .blocked
+
+        mov     cx, ax                  ; probe the leading edge
+        cmp     dx, 0
+        jl      .probe
+        add     cx, 15
+.probe:
+        mov     ax, [bp+8]
+        add     ax, 8
+        push    ax
+        push    cx
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jc      .blocked
+
+        mov     ax, [bx]
+        add     ax, dx
+        mov     [bx], ax
+        mov     al, 1
+        jmp     .done
+
+.blocked:
+        xor     al, al
+.done:
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; FallStep
+; Purpose: Gravity for an entity: lands on solid tiles, falls into pits.
+; Inputs: [BP+4] = address of X word, [BP+6] = address of Y word (8.8),
+;         [BP+8] = address of vertical speed word (8.8)
+; Outputs: AL = 0 in the air, 1 on the ground, 2 below the map
+; Registers changed: AL
+; ------------------------------------------
+FallStep:
+        push    bp
+        mov     bp, sp
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+
+        mov     si, [bp+4]
+        mov     bx, [bp+6]
+        mov     di, [bp+8]
+        xor     cx, cx                  ; 0 = before moving, 1 = after
+
+.check:
+        mov     dx, [bx]
+        shr     dx, 8
+        add     dx, TILE_SIZE           ; feet Y
+        mov     ax, [si]
+        add     ax, 4                   ; left foot
+        push    dx
+        push    ax
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jc      .grounded
+        mov     ax, [si]
+        add     ax, 11                  ; right foot
+        push    dx
+        push    ax
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jnc     .airborne
+
+.grounded:
+        and     dx, 0FFF0h
+        sub     dx, TILE_SIZE
+        shl     dx, 8
+        mov     [bx], dx
+        mov     word [di], 0
+        mov     al, 1
+        jmp     .done
+
+.airborne:
+        cmp     cx, 0
+        jne     .still_air
+        inc     cx
+        mov     ax, [di]
+        add     ax, FP_GRAVITY
+        cmp     ax, FP_MAX_FALL
+        jle     .speed_ok
+        mov     ax, FP_MAX_FALL
+.speed_ok:
+        mov     [di], ax
+        add     [bx], ax
+        mov     ax, [bx]
+        shr     ax, 8
+        cmp     ax, LEVEL_H_PX
+        jb      .check
+        mov     al, 2
+        jmp     .done
+
+.still_air:
+        xor     al, al
+.done:
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; EnemiesTouch
+; Purpose: Overlap test for two 16x16 enemy records (A shifted by an X offset).
+; Inputs: [BP+4] = record A, [BP+6] = record B, [BP+8] = X offset for A
+; Outputs: AL = 1 if overlapping
+; Registers changed: AL
+; ------------------------------------------
+EnemiesTouch:
+        push    bp
+        mov     bp, sp
+        push    bx
+        push    si
+
+        mov     si, [bp+4]
+        mov     bx, [bp+6]
+        mov     ax, [si+E_X]
+        add     ax, [bp+8]
+        sub     ax, [bx+E_X]
+        add     ax, 15
+        cmp     ax, 30                  ; |dx| < 16
+        ja      .no
+        mov     ax, [si+E_Y]
+        sub     ax, [bx+E_Y]
+        add     ax, 0FFFh
+        cmp     ax, 1FFEh               ; |dy| < 16 pixels (8.8)
+        ja      .no
+        mov     al, 1
+        jmp     .done
+.no:
+        xor     al, al
+.done:
+        pop     si
+        pop     bx
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; BlockedByEnemy
+; Purpose: Checks if the next pixel step would hit another walking enemy
+;          or a stationary shell (walkers turn around there).
+; Inputs: [BP+4] = enemy record
+; Outputs: AL = 1 if blocked
+; Registers changed: AL
+; ------------------------------------------
+BlockedByEnemy:
+        push    bp
+        mov     bp, sp
+        push    bx
+        push    si
+
+        mov     si, [bp+4]
+        mov     bx, enemy_table
+.next:
+        cmp     bx, si
+        je      .skip
+        mov     ax, [bx+E_STATE]
+        cmp     ax, ES_WALK
+        je      .test
+        cmp     ax, ES_SHELL
+        jne     .skip
+.test:
+        push    word [si+E_DIR]
+        push    bx
+        push    si
+        call    EnemiesTouch
+        add     sp, 6
+        cmp     al, 0
+        jne     .done
+.skip:
+        add     bx, ENEMY_SIZE
+        cmp     bx, enemy_table_end
+        jb      .next
+        xor     al, al
+.done:
+        pop     si
+        pop     bx
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; ShellKills
+; Purpose: A sliding shell removes every walking enemy it touches (+500).
+; Inputs: enemy_table
+; Outputs: Enemies removed, score updated
+; Registers changed: None
+; ------------------------------------------
+ShellKills:
+        push    ax
+        push    bx
+        push    si
+
+        mov     bx, enemy_table
+.outer:
+        cmp     word [bx+E_STATE], ES_SLIDE
+        jne     .next_outer
+        mov     si, enemy_table
+.inner:
+        cmp     word [si+E_STATE], ES_WALK
+        jne     .next_inner
+        push    word 0
+        push    si
+        push    bx
+        call    EnemiesTouch
+        add     sp, 6
+        cmp     al, 0
+        je      .next_inner
+        mov     word [si+E_STATE], ES_GONE
+        push    word 500
+        call    AddScore
+        add     sp, 2
+.next_inner:
+        add     si, ENEMY_SIZE
+        cmp     si, enemy_table_end
+        jb      .inner
+.next_outer:
+        add     bx, ENEMY_SIZE
+        cmp     bx, enemy_table_end
+        jb      .outer
+
+        pop     si
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; UpdateEnemies
+; Purpose: For every enemy: wake up near the screen, walk (turn at walls,
+;          enemies and Koopa platform edges), fall, flatten timer, removal.
+;          Then resolves shell kills.
+; Inputs: enemy_table, camera_x
+; Outputs: enemy_table updated
+; Registers changed: None
+; ------------------------------------------
+UpdateEnemies:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+
+        mov     bx, enemy_table
+.next_enemy:
+        cmp     word [bx+E_STATE], ES_GONE
+        je      near .skip
+
+        mov     ax, [bx+E_X]
+        sub     ax, [camera_x]          ; screen X
+        cmp     ax, -32
+        jl      near .remove
+
+        cmp     word [bx+E_STATE], ES_WAIT
+        jne     .awake
+        cmp     ax, SCREEN_W + TILE_SIZE
+        jge     near .skip
+        mov     word [bx+E_STATE], ES_WALK
+
+.awake:
+        cmp     word [bx+E_STATE], ES_FLAT
+        jne     .not_flat
+        dec     word [bx+E_TIMER]
+        jnz     near .skip
+        jmp     .remove
+
+.not_flat:
+        cmp     word [bx+E_GRACE], 0
+        je      .grace_done
+        dec     word [bx+E_GRACE]
+.grace_done:
+        cmp     word [bx+E_STATE], ES_SHELL
+        je      .fall                   ; a stopped shell only falls
+
+        mov     ax, [bx+E_XFRAC]        ; speed accumulates in 8.8
+        add     ax, [bx+E_SPEED]
+        mov     cl, ah
+        xor     ch, ch                  ; CX = whole pixels to move
+        xor     ah, ah
+        mov     [bx+E_XFRAC], ax
+
+.step_loop:
+        jcxz    .fall
+        cmp     word [bx+E_STATE], ES_WALK
+        jne     .try_step
+        cmp     word [bx+E_TYPE], ET_KOOPA
+        jne     .check_enemies
+        cmp     word [bx+E_VY], 0
+        jne     .check_enemies
+
+        mov     ax, [bx+E_X]            ; Koopa: look for ground ahead
+        cmp     word [bx+E_DIR], 0
+        jl      .edge_left
+        add     ax, TILE_SIZE
+        jmp     .edge_probe
+.edge_left:
+        dec     ax
+.edge_probe:
+        mov     dx, [bx+E_Y]
+        shr     dx, 8
+        add     dx, TILE_SIZE
+        push    dx
+        push    ax
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jnc     .turn
+
+.check_enemies:
+        push    bx
+        call    BlockedByEnemy
+        add     sp, 2
+        cmp     al, 0
+        jne     .turn
+
+.try_step:
+        mov     dx, [bx+E_Y]
+        shr     dx, 8
+        push    dx
+        push    word [bx+E_DIR]
+        lea     ax, [bx+E_X]
+        push    ax
+        call    TryStepX
+        add     sp, 6
+        cmp     al, 0
+        je      .turn
+        dec     cx
+        jmp     .step_loop
+
+.turn:
+        neg     word [bx+E_DIR]
+
+.fall:
+        lea     ax, [bx+E_VY]
+        push    ax
+        lea     ax, [bx+E_Y]
+        push    ax
+        lea     ax, [bx+E_X]
+        push    ax
+        call    FallStep
+        add     sp, 6
+        cmp     al, 2
+        jne     .skip
+
+.remove:
+        mov     word [bx+E_STATE], ES_GONE
+.skip:
+        add     bx, ENEMY_SIZE
+        cmp     bx, enemy_table_end
+        jb      near .next_enemy
+
+        call    ShellKills
+
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; HeroVsEnemies
+; Purpose: Mario against every enemy (Sections 5.5 to 5.7): stomp with
+;          chain points, hurt (Super shrinks, Small dies), kick a shell.
+; Inputs: enemy_table, hero state
+; Outputs: Enemy states, score, lives, hero_form, hero_hp, hero_dead
+; Registers changed: None
+; ------------------------------------------
+HeroVsEnemies:
+        push    ax
+        push    bx
+        push    dx
+        push    si
+
+        mov     bx, enemy_table
+.next_enemy:
+        mov     ax, [bx+E_STATE]
+        cmp     ax, ES_WALK
+        jb      near .skip
+        cmp     ax, ES_FLAT
+        je      near .skip
+        cmp     ax, ES_GONE
+        je      near .skip
+
+        push    word 16                 ; enemy rectangle
+        push    word 16
+        mov     ax, [bx+E_Y]
+        shr     ax, 8
+        push    ax
+        push    word [bx+E_X]
+        call    GetHeroHeight           ; Mario rectangle (12 wide, centred)
+        push    ax
+        push    word 12
+        call    GetHeroY
+        push    ax
+        call    GetHeroX
+        add     ax, 2
+        push    ax
+        call    RectOverlap
+        add     sp, 16
+        cmp     al, 0
+        je      near .skip
+
+        cmp     word [bx+E_STATE], ES_SHELL
+        je      near .shell_touch
+        cmp     word [bx+E_STATE], ES_SLIDE
+        jne     .stomp_test
+        cmp     word [bx+E_GRACE], 0
+        jne     near .skip
+
+.stomp_test:
+        mov     ax, [bx+E_Y]
+        shr     ax, 8
+        push    word 16
+        push    ax
+        push    word [bx+E_X]
+        call    CheckStompOrHurt
+        add     sp, 6
+        cmp     al, 0
+        je      .hurt
+
+        mov     al, [stomp_chain]       ; chain points, 1-UP from the 11th
+        cmp     al, 11
+        jae     .one_up
+        xor     ah, ah
+        dec     ax
+        shl     ax, 1
+        mov     si, ax
+        push    word [stomp_points+si]
+        call    AddScore
+        add     sp, 2
+        jmp     .rewarded
+.one_up:
+        call    AddLife
+.rewarded:
+        cmp     byte [key_state+SC_SPACE], 0
+        je      .bounce_done
+        mov     word [hero_vy], FP_STOMP_BOUNCE_HI
+.bounce_done:
+        cmp     word [bx+E_STATE], ES_SLIDE
+        je      .to_shell
+        cmp     word [bx+E_TYPE], ET_KOOPA
+        je      .to_shell
+        mov     word [bx+E_STATE], ES_FLAT
+        mov     word [bx+E_TIMER], FLAT_FRAMES
+        jmp     .skip
+.to_shell:
+        mov     word [bx+E_STATE], ES_SHELL
+        mov     word [bx+E_SPEED], 0
+        mov     word [bx+E_GRACE], KICK_GRACE
+        jmp     .skip
+
+.hurt:
+        cmp     word [invuln_timer], 0
+        jne     .skip                   ; invulnerable: nothing happens
+        cmp     byte [hero_form], 0
+        jne     .shrink
+        mov     byte [hero_dead], 1
+        jmp     .skip
+.shrink:
+        mov     byte [hero_form], 0
+        mov     byte [hero_hp], 1
+        mov     word [invuln_timer], INVULN_FRAMES
+        add     word [hero_y], 1000h    ; feet stay put, top moves down 16
+        jmp     .skip
+
+.shell_touch:
+        cmp     word [bx+E_GRACE], 0
+        jne     .skip
+        push    word 400
+        call    AddScore
+        add     sp, 2
+        mov     word [bx+E_STATE], ES_SLIDE
+        mov     word [bx+E_SPEED], FP_SHELL_SPEED
+        mov     word [bx+E_GRACE], KICK_GRACE
+        mov     word [bx+E_DIR], 1      ; slide away from Mario
+        call    GetHeroX
+        add     ax, 8
+        mov     dx, [bx+E_X]
+        add     dx, 8
+        cmp     ax, dx
+        jl      .skip
+        mov     word [bx+E_DIR], -1
+
+.skip:
+        add     bx, ENEMY_SIZE
+        cmp     bx, enemy_table_end
+        jb      near .next_enemy
+
+        pop     si
+        pop     dx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; DrawEnemies
+; Purpose: Draws every enemy that is not removed (mirrored by direction).
+; Inputs: enemy_table, camera_x
+; Outputs: Sprites drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawEnemies:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+
+        mov     bx, enemy_table
+        mov     cx, ENEMY_COUNT
+.next:
+        mov     ax, [bx+E_STATE]
+        cmp     ax, ES_GONE
+        je      .skip
+
+        mov     dx, goomba_walk
+        cmp     ax, ES_FLAT
+        jne     .not_flat
+        mov     dx, goomba_flat
+        jmp     .flags
+.not_flat:
+        cmp     ax, ES_SHELL
+        jb      .by_type
+        mov     dx, shell_sprite
+        jmp     .flags
+.by_type:
+        cmp     word [bx+E_TYPE], ET_KOOPA
+        jne     .flags
+        mov     dx, koopa_walk
+.flags:
+        xor     ax, ax                  ; art faces left, mirror when going right
+        cmp     word [bx+E_DIR], 0
+        jl      .draw
+        mov     ax, 1
+.draw:
+        push    ax
+        push    dx
+        mov     ax, [bx+E_Y]
+        shr     ax, 8
+        push    ax
+        push    word [bx+E_X]
+        call    DrawWorldSprite
+        add     sp, 8
+.skip:
+        add     bx, ENEMY_SIZE
+        loop    .next
+
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+
+; =====================================================================
+; MODULE 12 - BLOCKS, COINS AND POWER-UPS
+; =====================================================================
+
+; ------------------------------------------
+; AddCoin
+; Purpose: Coins +1; at 100 coins the counter resets and Mario gets a life.
+; Inputs: coins
+; Outputs: coins, lives
+; Registers changed: None
+; ------------------------------------------
+AddCoin:
+        inc     byte [coins]
+        cmp     byte [coins], 100
+        jb      .done
+        mov     byte [coins], 0
+        call    AddLife
+.done:
+        ret
+
+
+; ------------------------------------------
+; ResetMushrooms
+; Purpose: Removes every mushroom.
+; Inputs: None
+; Outputs: mush_table cleared
+; Registers changed: None
+; ------------------------------------------
+ResetMushrooms:
+        push    ax
+        push    cx
+        push    di
+        push    es
+
+        push    cs
+        pop     es
+        cld
+        mov     di, mush_table
+        mov     cx, MUSH_COUNT * MUSH_SIZE / 2
+        xor     ax, ax
+        rep     stosw
+
+        pop     es
+        pop     di
+        pop     cx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; SpawnMushroom
+; Purpose: Puts a mushroom on top of a block, moving right.
+; Inputs: [BP+4] = block column, [BP+6] = block row
+; Outputs: A free mushroom record is filled (nothing if all are used)
+; Registers changed: None
+; ------------------------------------------
+SpawnMushroom:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+
+        mov     bx, mush_table
+        mov     cx, MUSH_COUNT
+.find:
+        cmp     word [bx+M_ACTIVE], 0
+        je      .free
+        add     bx, MUSH_SIZE
+        loop    .find
+        jmp     .done
+.free:
+        mov     word [bx+M_ACTIVE], 1
+        mov     ax, [bp+4]
+        shl     ax, 4
+        mov     [bx+M_X], ax
+        mov     ax, [bp+6]
+        dec     ax
+        shl     ax, 4
+        shl     ax, 8
+        mov     [bx+M_Y], ax
+        mov     word [bx+M_VY], 0
+        mov     word [bx+M_DIR], 1
+.done:
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; UpdateMushrooms
+; Purpose: Moves each mushroom 1 px/frame, turns at walls, applies gravity,
+;          removes it in a pit or when left far behind.
+; Inputs: mush_table, camera_x
+; Outputs: mush_table updated
+; Registers changed: None
+; ------------------------------------------
+UpdateMushrooms:
+        push    ax
+        push    bx
+        push    dx
+
+        mov     bx, mush_table
+.next:
+        cmp     word [bx+M_ACTIVE], 0
+        je      .skip
+
+        mov     ax, [bx+M_X]
+        sub     ax, [camera_x]
+        cmp     ax, -32
+        jl      .remove
+
+        mov     dx, [bx+M_Y]
+        shr     dx, 8
+        push    dx
+        push    word [bx+M_DIR]
+        lea     ax, [bx+M_X]
+        push    ax
+        call    TryStepX
+        add     sp, 6
+        cmp     al, 0
+        jne     .fall
+        neg     word [bx+M_DIR]
+
+.fall:
+        lea     ax, [bx+M_VY]
+        push    ax
+        lea     ax, [bx+M_Y]
+        push    ax
+        lea     ax, [bx+M_X]
+        push    ax
+        call    FallStep
+        add     sp, 6
+        cmp     al, 2
+        jne     .skip
+.remove:
+        mov     word [bx+M_ACTIVE], 0
+.skip:
+        add     bx, MUSH_SIZE
+        cmp     bx, mush_table_end
+        jb      .next
+
+        pop     dx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; HeroVsMushrooms
+; Purpose: Collects a touched mushroom: +1000, and Small Mario becomes
+;          Super with his feet kept in place (HP never above 2).
+; Inputs: mush_table, hero state
+; Outputs: Score, hero_form, hero_hp, hero_y, mush_table
+; Registers changed: None
+; ------------------------------------------
+HeroVsMushrooms:
+        push    ax
+        push    bx
+
+        mov     bx, mush_table
+.next:
+        cmp     word [bx+M_ACTIVE], 0
+        je      .skip
+
+        push    word 16
+        push    word 16
+        mov     ax, [bx+M_Y]
+        shr     ax, 8
+        push    ax
+        push    word [bx+M_X]
+        call    GetHeroHeight
+        push    ax
+        push    word 12
+        call    GetHeroY
+        push    ax
+        call    GetHeroX
+        add     ax, 2
+        push    ax
+        call    RectOverlap
+        add     sp, 16
+        cmp     al, 0
+        je      .skip
+
+        mov     word [bx+M_ACTIVE], 0
+        push    word 1000
+        call    AddScore
+        add     sp, 2
+        cmp     byte [hero_form], 0
+        jne     .skip
+        mov     byte [hero_form], 1
+        mov     byte [hero_hp], 2
+        sub     word [hero_y], 1000h    ; feet stay put, top moves up 16
+.skip:
+        add     bx, MUSH_SIZE
+        cmp     bx, mush_table_end
+        jb      .next
+
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; ProcessBlockHit
+; Purpose: Reacts to the block Mario hit with his head (set by Module 10):
+;          brick (Super breaks it, +50), "?" coin (+200), "?" mushroom.
+;          Changes only the working map.
+; Inputs: hit_block_code, hit_block_col, hit_block_row, hero_form
+; Outputs: level_working, score, coins, mushrooms; hit_block_code cleared
+; Registers changed: None
+; ------------------------------------------
+ProcessBlockHit:
+        push    ax
+        push    cx
+        push    dx
+        push    si
+
+        cmp     byte [hit_block_code], 0
+        je      .done
+
+        xor     cx, cx
+        mov     cl, [hit_block_col]
+        xor     dx, dx
+        mov     dl, [hit_block_row]
+        mov     ax, dx
+        imul    ax, ax, MAP_WIDTH
+        add     ax, cx
+        mov     si, ax                  ; map offset of the block
+
+        mov     al, [level_working+si]
+        cmp     al, TILE_BRICK
+        je      .brick
+        cmp     al, TILE_Q_COIN
+        je      .coin
+        cmp     al, TILE_Q_MUSH
+        je      .mushroom
+        jmp     .clear
+
+.brick:
+        cmp     byte [hero_form], 0
+        je      .clear                  ; Small Mario only bumps it
+        mov     byte [level_working+si], TILE_SKY
+        push    word 50
+        call    AddScore
+        add     sp, 2
+        jmp     .clear
+
+.coin:
+        mov     byte [level_working+si], TILE_EMPTY
+        call    AddCoin
+        push    word 200
+        call    AddScore
+        add     sp, 2
+        jmp     .clear
+
+.mushroom:
+        mov     byte [level_working+si], TILE_EMPTY
+        push    dx
+        push    cx
+        call    SpawnMushroom
+        add     sp, 4
+
+.clear:
+        mov     byte [hit_block_code], 0
+.done:
+        pop     si
+        pop     dx
+        pop     cx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; CollectMapCoins
+; Purpose: Collects every coin tile that Mario's hitbox overlaps
+;          (+200, coins +1, tile becomes sky).
+; Inputs: hero_x, hero_y, hero_form
+; Outputs: level_working, coins, score
+; Registers changed: None
+; ------------------------------------------
+CollectMapCoins:
+        push    ax
+        push    cx
+        push    dx
+        push    si
+
+        call    GetHeroY
+        cmp     ax, LEVEL_H_PX
+        jae     .done                   ; fell out of the map
+        mov     dx, ax
+        call    GetHeroHeight
+        add     ax, dx
+        dec     ax
+        shr     ax, 4
+        cmp     ax, MAP_HEIGHT - 1
+        jbe     .row_ok
+        mov     ax, MAP_HEIGHT - 1
+.row_ok:
+        mov     [scan_row1], ax
+        shr     dx, 4                   ; first row
+
+        call    GetHeroX
+        mov     cx, ax
+        add     ax, 2
+        shr     ax, 4
+        mov     [scan_col0], ax
+        add     cx, 13
+        shr     cx, 4
+        mov     [scan_col1], cx
+
+.row_loop:
+        mov     cx, [scan_col0]
+.col_loop:
+        mov     ax, dx
+        imul    ax, ax, MAP_WIDTH
+        add     ax, cx
+        mov     si, ax
+        cmp     byte [level_working+si], TILE_COIN
+        jne     .next_col
+        mov     byte [level_working+si], TILE_SKY
+        call    AddCoin
+        push    word 200
+        call    AddScore
+        add     sp, 2
+.next_col:
+        inc     cx
+        cmp     cx, [scan_col1]
+        jbe     .col_loop
+        inc     dx
+        cmp     dx, [scan_row1]
+        jbe     .row_loop
+
+.done:
+        pop     si
+        pop     dx
+        pop     cx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; DrawMushrooms
+; Purpose: Draws every active mushroom.
+; Inputs: mush_table, camera_x
+; Outputs: Sprites drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawMushrooms:
+        push    ax
+        push    bx
+
+        mov     bx, mush_table
+.next:
+        cmp     word [bx+M_ACTIVE], 0
+        je      .skip
+        push    word 0
+        push    word mushroom_sprite
+        mov     ax, [bx+M_Y]
+        shr     ax, 8
+        push    ax
+        push    word [bx+M_X]
+        call    DrawWorldSprite
+        add     sp, 8
+.skip:
+        add     bx, MUSH_SIZE
+        cmp     bx, mush_table_end
+        jb      .next
+
+        pop     bx
+        pop     ax
+        ret
+
+
 ; ------------------------------------------
 ; GameLoop
 ; Purpose: Runs one frame per timer tick until ESC is pressed.
@@ -1754,6 +2892,12 @@ GameLoop:
 .frame:
         call    UpdatePhysics
         call    UpdateCollision
+        call    UpdateEnemies
+        call    UpdateMushrooms
+        call    HeroVsEnemies
+        call    HeroVsMushrooms
+        call    CollectMapCoins
+        call    ProcessBlockHit
         cmp     byte [hero_dead], 0
         je      .alive
         call    ResetLevelState
@@ -1761,7 +2905,8 @@ GameLoop:
         call    UpdateCamera
         call    ClearFrame
         call    DrawMap
-        call    DrawEntities
+        call    DrawMushrooms
+        call    DrawEnemies
         call    DrawHero
         call    WaitTick
         call    Present
@@ -1890,8 +3035,8 @@ sec_ticks       db 0
 game_clock      dw 300
 
 ; --- hero (Modules 9 & 10)
-hero_x          dw HERO_START_X << 8    ; 8.8 fixed-point world X
-hero_y          dw HERO_START_Y << 8    ; 8.8 fixed-point world Y
+hero_x          dw HERO_START_X << 4    ; 12.4 fixed-point world X (960 px does not fit 8.8)
+hero_y          dw HERO_START_Y << 8    ; 8.8 fixed-point world Y (read unsigned)
 hero_vx         dw 0                    ; 8.8 fixed-point horizontal velocity
 hero_vy         dw 0                    ; 8.8 fixed-point vertical velocity
 hero_flip       db 1                    ; 1 = mirror sprite (see note: art faces left)
@@ -1909,6 +3054,35 @@ hit_block_col   db 0
 hit_block_row   db 0
 hit_block_code  db 0
 anim_cnt        db 0
+
+; --- score / coins / lives (used from Module 12 on, Module 13 builds on them)
+score_lo        dw 0
+score_hi        dw 0
+coins           db 0
+lives           db 3
+
+; --- enemies (Module 11)
+enemy_table:
+        times ENEMY_COUNT * ENEMY_SIZE db 0
+enemy_table_end:
+
+enemy_init:                             ; type, world X, Y (pixels)
+        dw ET_GOOMBA, 288, 144
+        dw ET_GOOMBA, 384, 144
+        dw ET_KOOPA,  448, 144
+        dw ET_GOOMBA, 544, 144
+        dw ET_KOOPA,  720, 144
+        dw ET_GOOMBA, 800, 144
+
+stomp_points    dw 100, 200, 400, 500, 800, 1000, 2000, 4000, 5000, 8000
+
+; --- mushrooms and coin scan (Module 12)
+mush_table:
+        times MUSH_COUNT * MUSH_SIZE db 0
+mush_table_end:
+scan_col0       dw 0
+scan_col1       dw 0
+scan_row1       dw 0
 
 ; --- keys
 old_int9_off    dw 0
