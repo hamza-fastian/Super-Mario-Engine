@@ -79,6 +79,22 @@ FLAT_FRAMES     equ     18              ; flat Goomba stays about 1 s
 KICK_GRACE      equ     8               ; frames a kicked shell ignores Mario
 INVULN_FRAMES   equ     36              ; about 2 s after being hurt
 
+; Module 13 HUD layout (two rows)
+HUD_Y1          equ     2               ; Row 1
+HUD_Y2          equ     12              ; Row 2
+HUD_COLOR       equ     0Fh
+HUD_RED         equ     04h
+HUD_DARK        equ     08h
+
+; Row 1 positions
+HUD_X_SCORE     equ     2
+HUD_X_COINS     equ     100
+HUD_X_TIME      equ     200
+
+; Row 2 positions
+HUD_X_LIVES     equ     2
+HUD_X_HP        equ     80
+
 ; Enemy record (10 words)
 ENEMY_COUNT     equ     6
 ENEMY_SIZE      equ     20
@@ -1233,7 +1249,7 @@ Int1ChHandler:
         cmp     word [cs:game_clock], 0
         je      .chain
         inc     byte [cs:sec_ticks]
-        cmp     byte [cs:sec_ticks], 18
+        cmp     byte [cs:sec_ticks], 70
         jb      .chain
         mov     byte [cs:sec_ticks], 0
         dec     word [cs:game_clock]
@@ -2877,6 +2893,405 @@ DrawMushrooms:
         pop     ax
         ret
 
+; =====================================================================
+; MODULE 13 - SCORE, HEALTH, LIVES AND HUD
+; =====================================================================
+
+; ------------------------------------------
+; DrawChar
+; Purpose: Draws one 8x8 glyph into the frame buffer at (x, y).
+; Inputs: [BP+4]=screen X, [BP+6]=screen Y, [BP+8]=glyph index, [BP+10]=colour
+; Outputs: 8x8 pixels written into frame_seg
+; Registers changed: None
+; ------------------------------------------
+DrawChar:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+
+        mov     ax, [bp+4]
+        cmp     ax, 0
+        jl      .done
+        cmp     ax, SCREEN_W - 8
+        jg      .done
+        mov     ax, [bp+6]
+        cmp     ax, 0
+        jl      .done
+        cmp     ax, SCREEN_H - 8
+        jg      .done
+
+        mov     ax, [bp+8]
+        shl     ax, 3
+        mov     si, font_8x8
+        add     si, ax
+
+        mov     ax, [bp+6]
+        mov     bx, 320
+        mul     bx
+        add     ax, [bp+4]
+        mov     di, ax
+
+        mov     ax, [frame_seg]
+        mov     es, ax
+        mov     dl, [bp+10]
+        mov     cx, 8
+.row:
+        mov     al, [si]
+        mov     bx, 8
+.col:
+        test    al, 80h
+        jz      .skip
+        mov     [es:di], dl
+.skip:
+        shl     al, 1
+        inc     di
+        dec     bx
+        jnz     .col
+        add     di, 320 - 8
+        inc     si
+        dec     cx
+        jnz     .row
+
+.done:
+        pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; DrawNumber
+; Purpose: Draws N ASCII digits at (X,Y) using the font.
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=digit pointer, [BP+10]=len, [BP+12]=colour
+; Outputs: digits drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawNumber:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        push    si
+
+        mov     si, [bp+8]
+        mov     cx, [bp+10]
+        mov     bx, [bp+4]
+.loop:
+        jcxz    .done
+        xor     ah, ah
+        lodsb
+        sub     al, '0'
+        push    word [bp+12]
+        push    ax
+        push    word [bp+6]
+        push    bx
+        call    DrawChar
+        add     sp, 8
+        add     bx, 8
+        dec     cx
+        jmp     .loop
+.done:
+        pop     si
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; ScoreToDecimal
+; Purpose: 32-bit score_hi:score_lo -> 6 ASCII digits in digit_buf.
+; Inputs: score_hi, score_lo
+; Outputs: digit_buf[0..5] = '0'..'9'
+; Registers changed: None
+; ------------------------------------------
+ScoreToDecimal:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+
+        mov     dx, [score_hi]
+        mov     ax, [score_lo]
+
+        mov     si, digit_buf + 5
+        mov     cx, 6
+.loop:
+        mov     bx, 10
+        div     bx
+        add     dl, '0'
+        mov     [si], dl
+        dec     si
+        xor     dx, dx
+        dec     cx
+        jnz     .loop
+
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; ByteToDecimal2
+; Purpose: AL (0..255) -> 2 ASCII digits into [SI], [SI+1].
+; Inputs: AL = value, SI = destination
+; Outputs: 2 ASCII digits written
+; Registers changed: AX, DX
+; ------------------------------------------
+ByteToDecimal2:
+        xor     ah, ah
+        mov     dl, 10
+        div     dl
+        add     ah, '0'
+        add     al, '0'
+        mov     [si+1], ah
+        mov     [si], al
+        ret
+
+
+; ------------------------------------------
+; WordToDecimal3
+; Purpose: AX (0..999) -> 3 ASCII digits into [SI], [SI+1], [SI+2].
+; Inputs: AX = value, SI = destination
+; Outputs: 3 ASCII digits written
+; Registers changed: AX, BX, DX
+; ------------------------------------------
+WordToDecimal3:
+        mov     bx, 100
+        xor     dx, dx
+        div     bx
+        add     al, '0'
+        mov     [si], al
+        mov     ax, dx
+
+        mov     bx, 10
+        xor     dx, dx
+        div     bx
+        add     al, '0'
+        mov     [si+1], al
+        add     dl, '0'
+        mov     [si+2], dl
+        ret
+
+
+; ------------------------------------------
+; DrawHeart
+; Purpose: Draws filled or empty heart at (X,Y).
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=1 filled / 0 empty
+; Outputs: heart glyph into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawHeart:
+        push    bp
+        mov     bp, sp
+        mov     ax, [bp+8]
+        cmp     ax, 0
+        je      .empty
+        push    word HUD_RED
+        jmp     .draw
+.empty:
+        push    word HUD_DARK
+.draw:
+        push    word 38
+        push    word [bp+6]
+        push    word [bp+4]
+        call    DrawChar
+        add     sp, 8
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; DrawHUD
+; Purpose: Draws the one-row HUD every frame.
+;   Layout: S:000000 C:07 T:300 L:3 <3><3>
+; Inputs: score_hi, score_lo, coins, game_clock, lives, hero_hp
+; Outputs: HUD drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawHUD:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+
+        ; ================= ROW 1 =================
+        ; ---- SCORE ----
+        push    word HUD_COLOR
+        push    word 'S' - 'A' + 12
+        push    word HUD_Y1
+        push    word HUD_X_SCORE
+        call    DrawChar
+        add     sp, 8
+
+        push    word HUD_COLOR
+        push    word 10                 ; ':'
+        push    word HUD_Y1
+        push    word HUD_X_SCORE + 8
+        call    DrawChar
+        add     sp, 8
+
+        call    ScoreToDecimal
+        push    word HUD_COLOR
+        push    word 6
+        push    word digit_buf
+        push    word HUD_Y1
+        push    word HUD_X_SCORE + 20
+        call    DrawNumber
+        add     sp, 10
+
+        ; ---- COINS ----
+        push    word HUD_COLOR
+        push    word 'C' - 'A' + 12
+        push    word HUD_Y1
+        push    word HUD_X_COINS
+        call    DrawChar
+        add     sp, 8
+
+        push    word HUD_COLOR
+        push    word 10                 ; ':'
+        push    word HUD_Y1
+        push    word HUD_X_COINS + 8
+        call    DrawChar
+        add     sp, 8
+
+        mov     al, [coins]
+        mov     si, coin_buf
+        call    ByteToDecimal2
+        push    word HUD_COLOR
+        push    word 2
+        push    word coin_buf
+        push    word HUD_Y1
+        push    word HUD_X_COINS + 20
+        call    DrawNumber
+        add     sp, 10
+
+        ; ---- TIME ----
+        push    word HUD_COLOR
+        push    word 'T' - 'A' + 12
+        push    word HUD_Y1
+        push    word HUD_X_TIME
+        call    DrawChar
+        add     sp, 8
+
+        push    word HUD_COLOR
+        push    word 10                 ; ':'
+        push    word HUD_Y1
+        push    word HUD_X_TIME + 8
+        call    DrawChar
+        add     sp, 8
+
+        mov     ax, [game_clock]
+        cmp     ax, 999
+        jbe     .time_ok
+        mov     ax, 999
+.time_ok:
+        mov     si, time_buf
+        call    WordToDecimal3
+        push    word HUD_COLOR
+        push    word 3
+        push    word time_buf
+        push    word HUD_Y1
+        push    word HUD_X_TIME + 20
+        call    DrawNumber
+        add     sp, 10
+
+
+        ; ================= ROW 2 =================
+        ; ---- LIVES ----
+        push    word HUD_COLOR
+        push    word 'L' - 'A' + 12
+        push    word HUD_Y2
+        push    word HUD_X_LIVES
+        call    DrawChar
+        add     sp, 8
+
+        push    word HUD_COLOR
+        push    word 10                 ; ':'
+        push    word HUD_Y2
+        push    word HUD_X_LIVES + 8
+        call    DrawChar
+        add     sp, 8
+
+        mov     al, [lives]
+        mov     si, lives_buf
+        call    ByteToDecimal2
+        push    word HUD_COLOR
+        push    word 1
+        push    word lives_buf + 1
+        push    word HUD_Y2
+        push    word HUD_X_LIVES + 20
+        call    DrawNumber
+        add     sp, 10
+
+          ; ---- HP hearts ----
+        mov     al, [hero_hp]
+        cmp     al, 0
+        je      .h0
+        cmp     al, 1
+        je      .h1
+        
+        ; 2 hearts filled
+        push    word HUD_Y2             ; Y = 12
+        push    word 80                 ; X = 80 (Hardcoded)
+        push    word 1
+        call    DrawHeart
+        add     sp, 6
+        push    word HUD_Y2             ; Y = 12
+        push    word 90                 ; X = 90 (Hardcoded)
+        push    word 1
+        call    DrawHeart
+        add     sp, 6
+        jmp     .hp_done
+.h1:
+        push    word HUD_Y2             ; Y = 12
+        push    word 80                 ; X = 80
+        push    word 1
+        call    DrawHeart
+        add     sp, 6
+        push    word HUD_Y2             ; Y = 12
+        push    word 90                 ; X = 90
+        push    word 0
+        call    DrawHeart
+        add     sp, 6
+        jmp     .hp_done
+.h0:
+        push    word HUD_Y2             ; Y = 12
+        push    word 80                 ; X = 80
+        push    word 0
+        call    DrawHeart
+        add     sp, 6
+        push    word HUD_Y2             ; Y = 12
+        push    word 90                 ; X = 90
+        push    word 0
+        call    DrawHeart
+        add     sp, 6
+.hp_done:
+
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
 
 ; ------------------------------------------
 ; GameLoop
@@ -2898,7 +3313,9 @@ GameLoop:
         call    HeroVsMushrooms
         call    CollectMapCoins
         call    ProcessBlockHit
+
         cmp     byte [hero_dead], 0
+
         je      .alive
         call    ResetLevelState
 .alive:
@@ -2908,6 +3325,7 @@ GameLoop:
         call    DrawMushrooms
         call    DrawEnemies
         call    DrawHero
+        call    DrawHUD
         call    WaitTick
         call    Present
         cmp     byte [key_state+SC_ESC], 0
@@ -3106,6 +3524,54 @@ sprite_screen_x   dw 0
 sprite_screen_y   dw 0
 sprite_dest       dw 0
 sprite_pixel      db 0
+
+; --- Module 13: HUD digits, font, strings
+digit_buf       times 6 db '0'
+coin_buf        times 2 db '0'
+time_buf        times 3 db '0'
+lives_buf       db '0'
+
+; 8x8 font: glyph 0..9 = digits, 10 = ':', 12..37 = 'A'..'Z', 38 = heart
+font_8x8:
+        db 3Ch,66h,6Eh,76h,66h,66h,3Ch,00h
+        db 18h,38h,18h,18h,18h,18h,7Eh,00h
+        db 3Ch,66h,06h,0Ch,18h,30h,7Eh,00h
+        db 3Ch,66h,06h,1Ch,06h,66h,3Ch,00h
+        db 0Ch,1Ch,3Ch,6Ch,7Eh,0Ch,0Ch,00h
+        db 7Eh,60h,7Ch,06h,06h,66h,3Ch,00h
+        db 1Ch,30h,60h,7Ch,66h,66h,3Ch,00h
+        db 7Eh,06h,0Ch,18h,30h,30h,30h,00h
+        db 3Ch,66h,66h,3Ch,66h,66h,3Ch,00h
+        db 3Ch,66h,66h,3Eh,06h,0Ch,38h,00h
+        db 00h,18h,18h,00h,18h,18h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h
+        db 18h,3Ch,66h,66h,7Eh,66h,66h,00h
+        db 7Ch,66h,66h,7Ch,66h,66h,7Ch,00h
+        db 3Ch,66h,60h,60h,60h,66h,3Ch,00h
+        db 78h,6Ch,66h,66h,66h,6Ch,78h,00h
+        db 7Eh,60h,60h,7Ch,60h,60h,7Eh,00h
+        db 7Eh,60h,60h,7Ch,60h,60h,60h,00h
+        db 3Ch,66h,60h,6Eh,66h,66h,3Ch,00h
+        db 66h,66h,66h,7Eh,66h,66h,66h,00h
+        db 3Ch,18h,18h,18h,18h,18h,3Ch,00h
+        db 1Eh,0Ch,0Ch,0Ch,0Ch,6Ch,38h,00h
+        db 66h,6Ch,78h,70h,78h,6Ch,66h,00h
+        db 60h,60h,60h,60h,60h,60h,7Eh,00h
+        db 63h,77h,7Fh,6Bh,63h,63h,63h,00h
+        db 66h,76h,7Eh,7Eh,6Eh,66h,66h,00h
+        db 3Ch,66h,66h,66h,66h,66h,3Ch,00h
+        db 7Ch,66h,66h,7Ch,60h,60h,60h,00h
+        db 3Ch,66h,66h,66h,6Eh,3Ch,0Eh,00h
+        db 7Ch,66h,66h,7Ch,78h,6Ch,66h,00h
+        db 3Ch,66h,60h,3Ch,06h,66h,3Ch,00h
+        db 7Eh,18h,18h,18h,18h,18h,18h,00h
+        db 66h,66h,66h,66h,66h,66h,3Ch,00h
+        db 66h,66h,66h,66h,66h,3Ch,18h,00h
+        db 63h,63h,63h,6Bh,7Fh,77h,63h,00h
+        db 66h,66h,3Ch,18h,3Ch,66h,66h,00h
+        db 66h,66h,66h,3Ch,18h,18h,18h,00h
+        db 7Eh,06h,0Ch,18h,30h,60h,7Eh,00h
+        db 66h,0FFh,0FFh,0FFh,7Eh,3Ch,18h,00h
 
 ; ==========================================
 ; MODULE 4 SPRITE DATA
