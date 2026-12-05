@@ -3308,6 +3308,10 @@ DrawString:
         jne     .p4
         mov     ah, 41
 .p4:
+        cmp     al, ','
+        jne     .p5
+        mov     ah, 42
+.p5:
         mov     al, ah
 .draw:
         xor     ah, ah
@@ -4527,7 +4531,7 @@ sprite_pixel      db 0
 ; --- HUD digits, font, strings
 digit_buf       times 6 db '0'
 
-; 8x8 font: glyph 0..9 = digits, 10 = ':', 11 = blank, 12..37 = 'A'..'Z', 38 = heart, 39 '-', 40 '>', 41 '+'
+; 8x8 font: glyph 0..9 = digits, 10 = ':', 11 = blank, 12..37 = 'A'..'Z', 38 = heart, 39 '-', 40 '>', 41 '+', 42 ','
 font_8x8:
         db 3Ch,66h,6Eh,76h,66h,66h,3Ch,00h
         db 18h,38h,18h,18h,18h,18h,7Eh,00h
@@ -4571,6 +4575,7 @@ font_8x8:
         db 00h,00h,00h,7Eh,00h,00h,00h,00h      ; 39 '-'
         db 60h,30h,18h,0Ch,18h,30h,60h,00h      ; 40 '>'
         db 00h,18h,18h,7Eh,18h,18h,00h,00h      ; 41 '+'
+        db 00h,00h,00h,00h,00h,18h,18h,30h      ; 42 ','
 
 ; --- game states and screens
 game_state      db ST_TITLE
@@ -4593,7 +4598,7 @@ s_engine        db 'E N G I N E', 0
 s_start         db 'START GAME', 0
 s_exit          db 'EXIT', 0
 s_cursor        db '>', 0
-s_team          db 'Made by: HAMZA, FAROOQ, DANIYAL', 0
+s_team          db 'MADE BY: HAMZA, FAROOQ, DANIYAL', 0
 s_score         db 'SCORE', 0
 s_lives         db 'LIVES', 0
 s_paused        db 'P A U S E D', 0
