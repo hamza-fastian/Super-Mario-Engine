@@ -4593,7 +4593,7 @@ s_engine        db 'E N G I N E', 0
 s_start         db 'START GAME', 0
 s_exit          db 'EXIT', 0
 s_cursor        db '>', 0
-s_team          db 'GROUP: HAMZA FAROOQ DANIYAL', 0
+s_team          db 'Made by: HAMZA, FAROOQ, DANIYAL', 0
 s_score         db 'SCORE', 0
 s_lives         db 'LIVES', 0
 s_paused        db 'P A U S E D', 0
