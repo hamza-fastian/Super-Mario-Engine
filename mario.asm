@@ -1,7 +1,7 @@
 ; =====================================================================
-; MARIO.COM - Modules 1 to 12
+; MARIO.COM - Modules 1 to 14
 ; Build:  nasm -f bin mario.asm -o MARIO.COM
-; Keys:   Left/Right move, Left Shift runs, Space jumps, ESC quits
+; Keys:   Left/Right move, Left Shift runs, Space jumps, P pauses, ESC back/exit, Enter selects
 ; =====================================================================
 [BITS 16]
 [ORG 100h]
@@ -95,6 +95,23 @@ HUD_X_TIME      equ     200
 HUD_X_LIVES     equ     2
 HUD_X_HP        equ     80
 
+; Module 14 game states (index into state_table)
+ST_TITLE        equ     0
+ST_PLAYING      equ     1
+ST_PAUSED       equ     2
+ST_DYING        equ     3
+ST_LIFE_LOST    equ     4
+ST_WIN          equ     5
+ST_LEVEL_DONE   equ     6
+ST_GAME_OVER    equ     7
+ST_EXIT         equ     8
+
+LIFE_LOST_FRAMES equ    36              ; Life-lost screen, about 2 s
+WIN_FRAMES      equ     36              ; slide down the pole and walk off
+DEATH_GRAVITY   equ     0080h           ; stronger gravity for the death fall
+DEATH_HOP       equ     0F900h          ; -7.0 px/frame, rises about 48 px
+FLAG_COL        equ     58              ; map column of the flag pole
+
 ; Enemy record (10 words)
 ENEMY_COUNT     equ     6
 ENEMY_SIZE      equ     20
@@ -146,22 +163,9 @@ start:
         mov     ax, 0013h
         int     10h
 
-        ; Module 2 test screen (drawn straight to video memory)
-        call    ShowTestScreen
-        xor     ah, ah
-        int     16h
-
-        ; Level + game state
+        ; Level + game state (the title screen is the first thing shown)
         call    InitMap
         call    ResetLevelState
-
-        ; Module 4 sprite demo, now drawn through the frame buffer
-        call    ClearFrame
-        call    DrawMap
-        call    DrawSpriteDemo
-        call    Present
-        xor     ah, ah
-        int     16h
 
         ; Install hardware keyboard and timer handlers (Modules 7 & 8)
         call    InstallKeyboard
@@ -1244,6 +1248,9 @@ Int1ChHandler:
         push    ax
 
         inc     word [cs:tick_counter]
+
+        cmp     byte [cs:clock_running], 0
+        je      .chain
 
         ; Count 18 ticks (~1 second) to decrement 300s clock (Section 5.10)
         cmp     word [cs:game_clock], 0
@@ -3293,19 +3300,741 @@ DrawHUD:
         pop     ax
         ret
 
+; =====================================================================
+; MODULE 14 - GAME STATES, SCREENS AND MENUS
+; =====================================================================
+
+; Each macro below only expands to the usual push / call / add sp lines.
+%macro BOX 5                            ; x, y, width, height, colour -> FillBox
+        push    word %5
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    FillBox
+        add     sp, 10
+%endmacro
+
+%macro FRAME 5                          ; x, y, width, height, colour -> DrawBorder
+        push    word %5
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawBorder
+        add     sp, 10
+%endmacro
+
+%macro TEXT 4                           ; x, y, string, colour -> DrawString
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawString
+        add     sp, 8
+%endmacro
+
+%macro CTEXT 3                          ; y, string, colour -> DrawCentered
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawCentered
+        add     sp, 6
+%endmacro
+
+%macro DEC 5                            ; x, y, value, digits, colour -> DrawDecimal
+        push    word %5
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawDecimal
+        add     sp, 10
+%endmacro
+
+%macro SPRITE 4                         ; x, y, sprite, flags -> DrawSprite
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawSprite
+        add     sp, 8
+%endmacro
+
+%macro TILE 3                           ; x, y, tile code -> DrawTile
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawTile
+        add     sp, 6
+%endmacro
+
+%macro SETSTATE 1                       ; new state -> SetState
+        push    word %1
+        call    SetState
+        add     sp, 2
+%endmacro
+
+%macro KEY 1                            ; scan code -> AL = 1 on a fresh press
+        push    word %1
+        call    KeyPressed
+        add     sp, 2
+        cmp     al, 0
+%endmacro
+
 ; ------------------------------------------
-; GameLoop
-; Purpose: Runs one frame per timer tick until ESC is pressed.
-; Inputs: None
-; Outputs: Frame updated on screen
+; FillBox
+; Purpose: Fills a rectangle in the frame buffer with one colour.
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=width, [BP+10]=height, [BP+12]=colour
+; Outputs: Pixels written to frame_seg
 ; Registers changed: None
 ; ------------------------------------------
-GameLoop:
-        mov     ax, [tick_counter]
-        mov     [last_tick], ax
+FillBox:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    di
+        push    es
 
-.frame:
-        call    UpdatePhysics
+        mov     ax, [frame_seg]
+        mov     es, ax
+        mov     ax, [bp+6]
+        mov     bx, SCREEN_W
+        mul     bx
+        add     ax, [bp+4]
+        mov     di, ax
+        mov     dx, [bp+10]
+        mov     al, [bp+12]
+        cld
+.row:
+        mov     cx, [bp+8]
+        push    di
+        rep     stosb
+        pop     di
+        add     di, SCREEN_W
+        dec     dx
+        jnz     .row
+
+        pop     es
+        pop     di
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; DrawBorder
+; Purpose: Draws a 2-pixel rectangle outline.
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=width, [BP+10]=height, [BP+12]=colour
+; Outputs: Pixels written to frame_seg
+; Registers changed: None
+; ------------------------------------------
+DrawBorder:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+
+        BOX     [bp+4], [bp+6], [bp+8], 2, [bp+12]          ; top
+        mov     ax, [bp+6]
+        add     ax, [bp+10]
+        sub     ax, 2
+        BOX     [bp+4], ax, [bp+8], 2, [bp+12]              ; bottom
+        BOX     [bp+4], [bp+6], 2, [bp+10], [bp+12]         ; left
+        mov     bx, [bp+4]
+        add     bx, [bp+8]
+        sub     bx, 2
+        BOX     bx, [bp+6], 2, [bp+10], [bp+12]             ; right
+
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; DrawString
+; Purpose: Draws a zero-terminated string with the 8x8 font (A-Z, 0-9, space,
+;          ':', '-', '>', '+'; anything else is drawn as a blank).
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=string address, [BP+10]=colour
+; Outputs: Text drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawString:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    si
+
+        mov     si, [bp+8]
+        mov     bx, [bp+4]
+.next:
+        lodsb
+        cmp     al, 0
+        je      .done
+        cmp     al, 'A'
+        jb      .not_letter
+        cmp     al, 'Z'
+        ja      .punct
+        sub     al, 'A' - 12
+        jmp     .draw
+.not_letter:
+        cmp     al, '0'
+        jb      .punct
+        cmp     al, '9'
+        ja      .punct
+        sub     al, '0'
+        jmp     .draw
+.punct:
+        mov     ah, 11                  ; default: blank glyph
+        cmp     al, ':'
+        jne     .p1
+        mov     ah, 10
+.p1:
+        cmp     al, '-'
+        jne     .p2
+        mov     ah, 39
+.p2:
+        cmp     al, '>'
+        jne     .p3
+        mov     ah, 40
+.p3:
+        cmp     al, '+'
+        jne     .p4
+        mov     ah, 41
+.p4:
+        mov     al, ah
+.draw:
+        xor     ah, ah
+        push    word [bp+10]
+        push    ax
+        push    word [bp+6]
+        push    bx
+        call    DrawChar
+        add     sp, 8
+        add     bx, 8
+        jmp     .next
+
+.done:
+        pop     si
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; DrawCentered
+; Purpose: Draws a string centred horizontally on the screen.
+; Inputs: [BP+4]=Y, [BP+6]=string address, [BP+8]=colour
+; Outputs: Text drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawCentered:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    si
+
+        mov     si, [bp+6]
+        xor     ax, ax
+.len:
+        cmp     byte [si], 0
+        je      .got_len
+        inc     si
+        inc     ax
+        jmp     .len
+.got_len:
+        shl     ax, 2
+        neg     ax
+        add     ax, SCREEN_W / 2        ; X = 160 - 4 * length
+        push    word [bp+8]
+        push    word [bp+6]
+        push    word [bp+4]
+        push    ax
+        call    DrawString
+        add     sp, 8
+
+        pop     si
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; DrawDecimal
+; Purpose: Draws a number with a fixed count of digits. Divides by 10, pushes
+;          the remainders on the stack and pops them back in reverse order.
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=value, [BP+10]=digits, [BP+12]=colour
+; Outputs: Digits drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawDecimal:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+
+        mov     ax, [bp+8]
+        mov     cx, [bp+10]
+        mov     bx, 10
+.split:
+        xor     dx, dx
+        div     bx
+        push    dx
+        loop    .split
+
+        mov     cx, [bp+10]
+        mov     bx, [bp+4]
+.show:
+        pop     ax
+        push    word [bp+12]
+        push    ax
+        push    word [bp+6]
+        push    bx
+        call    DrawChar
+        add     sp, 8
+        add     bx, 8
+        loop    .show
+
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; KeyPressed
+; Purpose: Detects a fresh key press. The keyboard handler sets key_latch when
+;          a key goes down; reading it here clears it, so a press is seen once
+;          even if it is shorter than a frame.
+; Inputs: [BP+4] = scan code
+; Outputs: AL = 1 if the key was pressed since the last check, otherwise 0
+; Registers changed: AL
+; ------------------------------------------
+KeyPressed:
+        push    bp
+        mov     bp, sp
+        push    bx
+
+        mov     bx, [bp+4]
+        xor     al, al
+        xchg    al, [key_latch+bx]      ; read and clear in one step
+
+        pop     bx
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; SetState
+; Purpose: Switches the state machine; the game clock only runs in PLAYING.
+; Inputs: [BP+4] = new state number
+; Outputs: game_state, state_timer, clock_running
+; Registers changed: None
+; ------------------------------------------
+SetState:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    cx
+        push    di
+        push    es
+
+        push    cs                      ; forget presses made in the old state
+        pop     es
+        cld
+        mov     di, key_latch
+        mov     cx, 64
+        xor     ax, ax
+        rep     stosw
+
+        mov     ax, [bp+4]
+        mov     [game_state], al
+        mov     word [state_timer], 0
+        mov     byte [clock_running], 0
+        cmp     al, ST_PLAYING
+        jne     .done
+        mov     byte [clock_running], 1
+.done:
+        pop     es
+        pop     di
+        pop     cx
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; NewGame
+; Purpose: Starts a fresh game: score, coins and lives, then the level.
+; Inputs: None
+; Outputs: All game variables at their new-game values
+; Registers changed: None
+; ------------------------------------------
+NewGame:
+        mov     word [score_lo], 0
+        mov     word [score_hi], 0
+        mov     byte [coins], 0
+        mov     byte [lives], 3
+        call    ResetLevelState
+        ret
+
+
+; ------------------------------------------
+; DrawWorld
+; Purpose: Draws the level, items, enemies, Mario and the HUD (frame order 9).
+; Inputs: Game state
+; Outputs: Frame buffer holds the playing screen
+; Registers changed: None
+; ------------------------------------------
+DrawWorld:
+        call    ClearFrame
+        call    DrawMap
+        call    DrawMushrooms
+        call    DrawEnemies
+        call    DrawHero
+        call    DrawHUD
+        BOX     0, 192, SCREEN_W, 8, 0      ; bottom 8 pixels stay black
+        ret
+
+
+; ------------------------------------------
+; DrawTitleScreen
+; Purpose: Title screen: brick border, ground, Mario and a Goomba, name,
+;          menu box with highlight, and the team line.
+; Inputs: menu_sel
+; Outputs: Frame buffer holds the title screen
+; Registers changed: None
+; ------------------------------------------
+DrawTitleScreen:
+        push    ax
+        push    cx
+
+        call    ClearFrame
+        BOX     0, 192, SCREEN_W, 8, 0
+
+        xor     cx, cx                  ; top and bottom brick rows
+.cols:
+        mov     ax, cx
+        shl     ax, 4
+        TILE    ax, 0, TILE_BRICK
+        TILE    ax, 176, TILE_BRICK
+        inc     cx
+        cmp     cx, 20
+        jb      .cols
+
+        mov     cx, 1                   ; left and right brick columns
+.rows:
+        mov     ax, cx
+        shl     ax, 4
+        TILE    0, ax, TILE_BRICK
+        TILE    304, ax, TILE_BRICK
+        inc     cx
+        cmp     cx, 11
+        jb      .rows
+
+        mov     cx, 1                   ; ground strip
+.ground:
+        mov     ax, cx
+        shl     ax, 4
+        TILE    ax, 160, TILE_GROUND
+        inc     cx
+        cmp     cx, 19
+        jb      .ground
+
+        SPRITE  32, 144, mario_stand, 1     ; Mario facing right
+        SPRITE  272, 144, goomba_walk, 0
+
+        CTEXT   33, s_title, 0Eh            ; name with a shadow
+        CTEXT   34, s_title, 04h
+        CTEXT   52, s_engine, 0Fh
+
+        BOX     104, 84, 112, 44, 0         ; menu box
+        FRAME   104, 84, 112, 44, 0Fh
+
+        mov     ax, 0Fh                 ; yellow = selected
+        cmp     byte [menu_sel], 0
+        jne     .start_colour
+        mov     ax, 0Eh
+.start_colour:
+        TEXT    128, 94, s_start, ax
+        mov     ax, 0Fh
+        cmp     byte [menu_sel], 1
+        jne     .exit_colour
+        mov     ax, 0Eh
+.exit_colour:
+        TEXT    128, 110, s_exit, ax
+
+        xor     ax, ax                  ; cursor next to the selection
+        mov     al, [menu_sel]
+        shl     ax, 4
+        add     ax, 94
+        TEXT    112, ax, s_cursor, 0Eh
+
+        CTEXT   164, s_team, 0Fh        ; team line (edit s_team in the data)
+
+        pop     cx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; DrawPauseBox
+; Purpose: Draws the PAUSED box over the frozen game picture.
+; Inputs: None
+; Outputs: Box drawn into frame buffer
+; Registers changed: None
+; ------------------------------------------
+DrawPauseBox:
+        BOX     88, 72, 144, 56, 0
+        FRAME   88, 72, 144, 56, 0Fh
+        CTEXT   84, s_paused, 0Eh
+        CTEXT   106, s_resume, 0Fh
+        ret
+
+
+; ------------------------------------------
+; DrawLifeLostScreen
+; Purpose: Black screen with WORLD 1-1, Mario icon and the lives left.
+; Inputs: lives
+; Outputs: Frame buffer holds the life-lost screen
+; Registers changed: None
+; ------------------------------------------
+DrawLifeLostScreen:
+        push    ax
+
+        BOX     0, 0, SCREEN_W, SCREEN_H, 0
+        CTEXT   56, s_world, 0Fh
+        SPRITE  112, 84, mario_stand, 1
+        TEXT    144, 88, s_times, 0Fh
+        xor     ax, ax
+        mov     al, [lives]
+        DEC     168, 88, ax, 2, 0Fh
+        CTEXT   128, s_lives_left, 0Eh
+
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; DrawLevelDoneScreen
+; Purpose: Level Complete screen: coins, time left, time bonus, final score.
+; Inputs: coins, lvl_time, lvl_bonus, score
+; Outputs: Frame buffer holds the level-complete screen
+; Registers changed: None
+; ------------------------------------------
+DrawLevelDoneScreen:
+        push    ax
+
+        BOX     0, 0, SCREEN_W, SCREEN_H, 01h
+        FRAME   24, 24, 272, 152, 0Eh
+        CTEXT   40, s_complete, 0Eh
+
+        TEXT    64, 72, s_coins, 0Fh
+        xor     ax, ax
+        mov     al, [coins]
+        DEC     200, 72, ax, 2, 0Fh
+
+        TEXT    64, 88, s_time_left, 0Fh
+        DEC     200, 88, [lvl_time], 3, 0Fh
+        TEXT    232, 88, s_x50, 0Fh
+
+        TEXT    64, 104, s_bonus, 0Fh
+        DEC     200, 104, [lvl_bonus], 5, 0Fh
+
+        TEXT    64, 128, s_final, 0Eh
+        call    ScoreToDecimal
+        push    word 0Eh
+        push    word 6
+        push    word digit_buf
+        push    word 128
+        push    word 200
+        call    DrawNumber
+        add     sp, 10
+
+        CTEXT   156, s_enter_cont, 0Ah
+
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; DrawGameOverScreen
+; Purpose: Game Over screen with the final score, coins and time.
+; Inputs: score, coins, game_clock
+; Outputs: Frame buffer holds the game-over screen
+; Registers changed: None
+; ------------------------------------------
+DrawGameOverScreen:
+        push    ax
+
+        BOX     0, 0, SCREEN_W, SCREEN_H, 0
+        FRAME   32, 32, 256, 136, 04h
+        CTEXT   64, s_game_over, 04h
+
+        TEXT    72, 96, s_final, 0Fh
+        call    ScoreToDecimal
+        push    word 0Fh
+        push    word 6
+        push    word digit_buf
+        push    word 96
+        push    word 176
+        call    DrawNumber
+        add     sp, 10
+
+        TEXT    72, 116, s_coins, 0Eh
+        xor     ax, ax
+        mov     al, [coins]
+        DEC     128, 116, ax, 2, 0Eh
+        TEXT    168, 116, s_time, 0Eh
+        DEC     208, 116, [game_clock], 3, 0Eh
+
+        CTEXT   144, s_enter_title, 0Ah
+
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; BeginDeath
+; Purpose: Mario died: freeze the world and start the death animation
+;          (a hop for enemy or clock deaths, none for a pit).
+; Inputs: hero state
+; Outputs: game_state = DYING
+; Registers changed: None
+; ------------------------------------------
+BeginDeath:
+        push    ax
+        push    dx
+
+        mov     word [invuln_timer], 0
+        mov     byte [on_ground], 0
+        mov     word [hero_vx], 0
+        mov     word [hero_vy], DEATH_HOP
+        call    GetHeroY
+        mov     dx, ax
+        call    GetHeroHeight
+        add     ax, dx
+        cmp     ax, LEVEL_H_PX
+        jb      .hop
+        mov     word [hero_vy], 0       ; pit death: just keep falling
+.hop:
+        SETSTATE ST_DYING
+
+        pop     dx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; BeginWin
+; Purpose: Flag touched: add the flag points for the height of Mario's feet,
+;          snap him to the pole and start the win sequence.
+; Inputs: hero_x, hero_y, hero_form
+; Outputs: score, hero position, game_state = WIN
+; Registers changed: None
+; ------------------------------------------
+BeginWin:
+        push    ax
+        push    bx
+        push    dx
+
+        call    GetHeroY
+        mov     dx, ax
+        call    GetHeroHeight
+        add     ax, dx
+        dec     ax
+        shr     ax, 4                   ; map row of Mario's feet
+        cmp     ax, MAP_HEIGHT - 1
+        jbe     .row_ok
+        mov     ax, MAP_HEIGHT - 1
+.row_ok:
+        shl     ax, 1
+        mov     bx, ax
+        push    word [flag_points+bx]
+        call    AddScore
+        add     sp, 2
+
+        mov     word [hero_x], (FLAG_COL * TILE_SIZE - 8) << 4
+        mov     word [hero_vx], 0
+        mov     word [hero_vy], 0
+        mov     byte [on_ground], 0
+        mov     word [invuln_timer], 0
+        SETSTATE ST_WIN
+
+        pop     dx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StateTitle
+; Purpose: TITLE: Up/Down move the highlight, Enter on START begins a new
+;          game, Enter on EXIT or Esc leaves the program.
+; Inputs: Keys, menu_sel
+; Outputs: Screen drawn, state may change
+; Registers changed: None
+; ------------------------------------------
+StateTitle:
+        push    ax
+
+        KEY     SC_UP
+        je      .not_up
+        mov     byte [menu_sel], 0
+.not_up:
+        KEY     SC_DOWN
+        je      .not_down
+        mov     byte [menu_sel], 1
+.not_down:
+        KEY     SC_ESC
+        jne     .exit
+        KEY     SC_ENTER
+        je      .draw
+        cmp     byte [menu_sel], 0
+        jne     .exit
+        call    NewGame
+        SETSTATE ST_PLAYING
+        jmp     .done
+.exit:
+        SETSTATE ST_EXIT
+        jmp     .done
+.draw:
+        call    DrawTitleScreen
+.done:
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StatePlaying
+; Purpose: PLAYING: one frame in the order of Section 5.13. P pauses,
+;          Esc returns to the title, death and the flag change the state.
+; Inputs: Keys, game state
+; Outputs: World updated and drawn, state may change
+; Registers changed: None
+; ------------------------------------------
+StatePlaying:
+        push    ax
+
+        KEY     SC_ESC
+        jne     .to_title
+        KEY     SC_P
+        jne     .to_pause
+
+        call    UpdatePhysics           ; steps 3 to 6
         call    UpdateCollision
         call    UpdateEnemies
         call    UpdateMushrooms
@@ -3314,22 +4043,263 @@ GameLoop:
         call    CollectMapCoins
         call    ProcessBlockHit
 
-        cmp     byte [hero_dead], 0
+        cmp     byte [hero_dead], 0     ; step 7
+        je      .check_flag
+        call    BeginDeath
+        jmp     .render
+.check_flag:
+        cmp     byte [level_won], 0
+        je      .render
+        call    BeginWin
 
-        je      .alive
+.render:
+        call    UpdateCamera            ; steps 8 and 9
+        call    DrawWorld
+        jmp     .done
+
+.to_title:
+        SETSTATE ST_TITLE
+        jmp     .done
+.to_pause:
+        SETSTATE ST_PAUSED
+        call    DrawWorld
+        call    DrawPauseBox
+.done:
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StatePaused
+; Purpose: PAUSED: everything frozen, P resumes, Esc returns to the title.
+; Inputs: Keys
+; Outputs: Frozen picture with the PAUSED box, state may change
+; Registers changed: None
+; ------------------------------------------
+StatePaused:
+        push    ax
+
+        KEY     SC_P
+        jne     .resume
+        KEY     SC_ESC
+        jne     .to_title
+
+        call    DrawWorld
+        call    DrawPauseBox
+        jmp     .done
+.resume:
+        SETSTATE ST_PLAYING
+        call    DrawWorld
+        jmp     .done
+.to_title:
+        SETSTATE ST_TITLE
+.done:
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StateDying
+; Purpose: DYING: Mario hops (unless he fell in a pit) and falls off the
+;          screen with no collisions; then lives - 1 and the next screen.
+; Inputs: hero_y, hero_vy, lives
+; Outputs: Animation drawn, state moves to LIFE LOST or GAME OVER
+; Registers changed: None
+; ------------------------------------------
+StateDying:
+        push    ax
+
+        mov     ax, [hero_vy]
+        add     ax, DEATH_GRAVITY       ; no collisions and no speed limit
+        mov     [hero_vy], ax
+        add     [hero_y], ax
+
+        call    GetHeroY
+        cmp     ax, SCREEN_H
+        jb      .draw                   ; still on the screen
+
+        dec     byte [lives]
+        jz      .no_lives
+        SETSTATE ST_LIFE_LOST
+        jmp     .done
+.no_lives:
+        SETSTATE ST_GAME_OVER
+        jmp     .done
+.draw:
+        call    DrawWorld
+.done:
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StateLifeLost
+; Purpose: LIFE LOST: shows the lives left for about 2 s, then restarts
+;          the level (score and coins are kept).
+; Inputs: state_timer
+; Outputs: Screen drawn, state returns to PLAYING
+; Registers changed: None
+; ------------------------------------------
+StateLifeLost:
+        inc     word [state_timer]
+        cmp     word [state_timer], LIFE_LOST_FRAMES
+        jb      .draw
         call    ResetLevelState
-.alive:
-        call    UpdateCamera
-        call    ClearFrame
+        SETSTATE ST_PLAYING
+        ret
+.draw:
+        call    DrawLifeLostScreen
+        ret
+
+
+; ------------------------------------------
+; StateWin
+; Purpose: WIN SEQUENCE: Mario slides down the pole, then disappears; after
+;          WIN_FRAMES the time bonus (time x 50) is added.
+; Inputs: state_timer, hero_y, game_clock
+; Outputs: state moves to LEVEL COMPLETE, lvl_time, lvl_bonus, score
+; Registers changed: None
+; ------------------------------------------
+StateWin:
+        push    ax
+        push    bx
+        push    dx
+
+        inc     word [state_timer]
+        call    GetHeroY                ; slide until his feet reach the base block
+        mov     dx, ax
+        call    GetHeroHeight
+        add     ax, dx
+        cmp     ax, 9 * TILE_SIZE
+        jae     .slid
+        add     word [hero_y], 2 << 8
+.slid:
+        cmp     word [state_timer], WIN_FRAMES
+        jb      .draw
+
+        mov     ax, [game_clock]
+        cmp     ax, 300
+        jbe     .time_ok
+        mov     ax, 300
+.time_ok:
+        mov     [lvl_time], ax
+        mov     bx, 50
+        mul     bx
+        mov     [lvl_bonus], ax
+        push    ax
+        call    AddScore
+        add     sp, 2
+        SETSTATE ST_LEVEL_DONE
+        jmp     .done
+.draw:
+        call    ClearFrame              ; Mario is hidden in the second half
         call    DrawMap
         call    DrawMushrooms
         call    DrawEnemies
+        cmp     word [state_timer], WIN_FRAMES / 2
+        jae     .hidden
         call    DrawHero
+.hidden:
         call    DrawHUD
+        BOX     0, 192, SCREEN_W, 8, 0
+.done:
+        pop     dx
+        pop     bx
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StateLevelDone
+; Purpose: LEVEL COMPLETE: shows the totals, Enter returns to the title.
+; Inputs: Keys
+; Outputs: Screen drawn, state may change
+; Registers changed: None
+; ------------------------------------------
+StateLevelDone:
+        push    ax
+
+        KEY     SC_ENTER
+        jne     .to_title
+        call    DrawLevelDoneScreen
+        jmp     .done
+.to_title:
+        SETSTATE ST_TITLE
+.done:
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StateGameOver
+; Purpose: GAME OVER: shows the final score, Enter returns to the title.
+; Inputs: Keys
+; Outputs: Screen drawn, state may change
+; Registers changed: None
+; ------------------------------------------
+StateGameOver:
+        push    ax
+
+        KEY     SC_ENTER
+        jne     .to_title
+        call    DrawGameOverScreen
+        jmp     .done
+.to_title:
+        SETSTATE ST_TITLE
+.done:
+        pop     ax
+        ret
+
+
+; ------------------------------------------
+; StateExit
+; Purpose: EXIT: nothing to do, GameLoop sees the state and returns.
+; Inputs: None
+; Outputs: None
+; Registers changed: None
+; ------------------------------------------
+StateExit:
+        ret
+
+
+; ------------------------------------------
+; RunState
+; Purpose: Calls the handler of the current state through the jump table.
+; Inputs: game_state
+; Outputs: See the state handlers
+; Registers changed: None
+; ------------------------------------------
+RunState:
+        push    bx
+
+        xor     bx, bx
+        mov     bl, [game_state]
+        shl     bx, 1
+        call    word [state_table+bx]
+
+        pop     bx
+        ret
+
+
+; ------------------------------------------
+; GameLoop
+; Purpose: One frame per timer tick: run the current state, wait for the
+;          tick, copy the frame buffer to the screen.
+;          Returns when the state machine reaches EXIT.
+; Inputs: None
+; Outputs: Game runs until EXIT
+; Registers changed: None
+; ------------------------------------------
+GameLoop:
+        mov     ax, [tick_counter]
+        mov     [last_tick], ax
+
+.frame:
+        call    RunState
         call    WaitTick
         call    Present
-        cmp     byte [key_state+SC_ESC], 0
-        je      .frame
+        cmp     byte [game_state], ST_EXIT
+        jne     .frame
         ret
 
 
@@ -3409,6 +4379,12 @@ Int9Handler:
         mov al, ah
         shr al, 7
         xor al, 1                       ; 1 = pressed, 0 = released
+        cmp al, 0
+        je .store
+        cmp byte [cs:key_state+bx], 0
+        jne .store                      ; already down: auto-repeat
+        mov byte [cs:key_latch+bx], 1   ; fresh press, kept until the game reads it
+.store:
         mov [cs:key_state+bx], al
 
 .e0_ignore:
@@ -3531,7 +4507,7 @@ coin_buf        times 2 db '0'
 time_buf        times 3 db '0'
 lives_buf       db '0'
 
-; 8x8 font: glyph 0..9 = digits, 10 = ':', 12..37 = 'A'..'Z', 38 = heart
+; 8x8 font: glyph 0..9 = digits, 10 = ':', 11 = blank, 12..37 = 'A'..'Z', 38 = heart, 39 '-', 40 '>', 41 '+'
 font_8x8:
         db 3Ch,66h,6Eh,76h,66h,66h,3Ch,00h
         db 18h,38h,18h,18h,18h,18h,7Eh,00h
@@ -3572,6 +4548,47 @@ font_8x8:
         db 66h,66h,66h,3Ch,18h,18h,18h,00h
         db 7Eh,06h,0Ch,18h,30h,60h,7Eh,00h
         db 66h,0FFh,0FFh,0FFh,7Eh,3Ch,18h,00h
+        db 00h,00h,00h,7Eh,00h,00h,00h,00h      ; 39 '-'
+        db 60h,30h,18h,0Ch,18h,30h,60h,00h      ; 40 '>'
+        db 00h,18h,18h,7Eh,18h,18h,00h,00h      ; 41 '+'
+
+; --- Module 14: game states and screens
+game_state      db ST_TITLE
+menu_sel        db 0                    ; 0 = START GAME, 1 = EXIT
+clock_running   db 0                    ; the timer handler only counts when 1
+state_timer     dw 0
+lvl_time        dw 0
+lvl_bonus       dw 0
+key_latch       times 128 db 0         ; set by the keyboard handler on a fresh press
+
+state_table     dw StateTitle, StatePlaying, StatePaused, StateDying
+                dw StateLifeLost, StateWin, StateLevelDone, StateGameOver
+                dw StateExit
+
+; flag points by map row of Mario's feet (rows 0 to 11)
+flag_points     dw 5000, 5000, 5000, 5000, 2000, 800, 400, 400, 100, 100, 100, 100
+
+s_title         db 'SUPER MARIO', 0
+s_engine        db 'E N G I N E', 0
+s_start         db 'START GAME', 0
+s_exit          db 'EXIT', 0
+s_cursor        db '>', 0
+s_team          db 'GROUP 00 ALI SARA HAMZA', 0     ; edit: your group and names
+s_paused        db 'P A U S E D', 0
+s_resume        db 'PRESS P TO RESUME', 0
+s_world         db 'WORLD 1-1', 0
+s_times         db 'X', 0
+s_lives_left    db 'LIVES LEFT', 0
+s_complete      db 'LEVEL COMPLETE', 0
+s_coins         db 'COINS', 0
+s_time_left     db 'TIME LEFT', 0
+s_x50           db 'X 50', 0
+s_bonus         db 'TIME BONUS', 0
+s_final         db 'FINAL SCORE', 0
+s_time          db 'TIME', 0
+s_game_over     db 'G A M E   O V E R', 0
+s_enter_cont    db 'PRESS ENTER TO CONTINUE', 0
+s_enter_title   db 'PRESS ENTER FOR THE TITLE', 0
 
 ; ==========================================
 ; MODULE 4 SPRITE DATA
