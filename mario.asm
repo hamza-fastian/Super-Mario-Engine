@@ -1,5 +1,5 @@
 ; =====================================================================
-; MARIO.COM - Modules 1 to 14
+; MARIO.COM - Modules 1 to 15
 ; Build:  nasm -f bin mario.asm -o MARIO.COM
 ; Keys:   Left/Right move, Left Shift runs, Space jumps, P pauses, ESC back/exit, Enter selects
 ; =====================================================================
@@ -7,9 +7,11 @@
 [ORG 100h]
 
 ; ---------------------------------------------------------------------
-; CONSTANTS (Module 1 & Appendix A)
+; CONSTANTS
 ; ---------------------------------------------------------------------
 SCREEN_W        equ     320
+TICKS_PER_SEC   equ     30              ; timer speed used by the game
+PIT_DIVISOR     equ     39773           ; 1193182 / 30
 SCREEN_H        equ     200
 VIDEO_SEG       equ     0A000h
 FRAME_WORDS     equ     32000           ; 64000 bytes as words
@@ -27,7 +29,7 @@ CAM_MAX_X       equ     LEVEL_W_PX - SCREEN_W       ; 640
 
 COL_SKY         equ     09h
 
-; Tile codes (Appendix A.2)
+; Tile codes
 TILE_SKY        equ     0
 TILE_GROUND     equ     1
 TILE_BRICK      equ     2
@@ -42,8 +44,9 @@ TILE_STAIR      equ     10
 TILE_COIN       equ     11
 TILE_FLAG       equ     12
 
-; Scan codes (Appendix A.3)
+; Scan codes
 SC_ESC          equ     01h
+SC_T            equ     14h
 SC_P            equ     19h
 SC_ENTER        equ     1Ch
 SC_A            equ     1Eh
@@ -58,7 +61,7 @@ SC_DOWN         equ     50h
 HERO_START_X    equ     32
 HERO_START_Y    equ     144
 
-; 8.8 Fixed-Point Physics Constants (Appendix A.5)
+; 8.8 Fixed-Point Physics Constants
 FP_WALK_ACCEL   equ     0020h           ; 0.125 px/frame
 FP_FRICTION     equ     0010h           ; 0.0625 px/frame
 FP_MAX_WALK     equ     0180h           ; 1.5 px/frame
@@ -69,33 +72,25 @@ FP_JUMP_CUTOFF  equ     0FE00h          ; -2.0 px/frame
 FP_MAX_FALL     equ     0400h           ; 4.0 px/frame
 FP_STOMP_BOUNCE equ     0FD00h          ; -3.0 px/frame
 
-; Module 11/12 additions
+; Enemy, shell and timer values
 FP_STOMP_BOUNCE_HI equ  0FB00h          ; -5.0 px/frame (Space held)
 FP_GOOMBA_SPEED equ     0080h           ; 0.5 px/frame
 FP_KOOPA_SPEED  equ     00C0h           ; 0.75 px/frame
 FP_SHELL_SPEED  equ     0300h           ; 3.0 px/frame
 
-FLAT_FRAMES     equ     18              ; flat Goomba stays about 1 s
+FLAT_FRAMES     equ     30              ; flat Goomba stays about 1 s
 KICK_GRACE      equ     8               ; frames a kicked shell ignores Mario
-INVULN_FRAMES   equ     36              ; about 2 s after being hurt
+INVULN_FRAMES   equ     60              ; about 2 s after being hurt
 
-; Module 13 HUD layout (two rows)
-HUD_Y1          equ     2               ; Row 1
-HUD_Y2          equ     12              ; Row 2
-HUD_COLOR       equ     0Fh
+; Heart colours
 HUD_RED         equ     04h
 HUD_DARK        equ     08h
 
 ; Row 1 positions
-HUD_X_SCORE     equ     2
-HUD_X_COINS     equ     100
-HUD_X_TIME      equ     200
 
 ; Row 2 positions
-HUD_X_LIVES     equ     2
-HUD_X_HP        equ     80
 
-; Module 14 game states (index into state_table)
+; Game states (index into state_table)
 ST_TITLE        equ     0
 ST_PLAYING      equ     1
 ST_PAUSED       equ     2
@@ -106,8 +101,8 @@ ST_LEVEL_DONE   equ     6
 ST_GAME_OVER    equ     7
 ST_EXIT         equ     8
 
-LIFE_LOST_FRAMES equ    36              ; Life-lost screen, about 2 s
-WIN_FRAMES      equ     36              ; slide down the pole and walk off
+LIFE_LOST_FRAMES equ     60              ; Life-lost screen, about 2 s
+WIN_FRAMES      equ     60              ; slide down the pole and walk off
 DEATH_GRAVITY   equ     0080h           ; stronger gravity for the death fall
 DEATH_HOP       equ     0F900h          ; -7.0 px/frame, rises about 48 px
 FLAG_COL        equ     58              ; map column of the flag pole
@@ -145,6 +140,84 @@ M_Y             equ     4
 M_VY            equ     6
 M_DIR           equ     8
 
+; Macros: each one is just push parameters, call, then add sp.
+%macro FILL 5                            ; x, y, width, height, colour -> FillRect
+        push    word %5
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    FillRect
+        add     sp, 10
+%endmacro
+
+%macro FRAME 5                          ; x, y, width, height, colour -> DrawBorder
+        push    word %5
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawBorder
+        add     sp, 10
+%endmacro
+
+%macro TEXT 4                           ; x, y, string, colour -> DrawString
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawString
+        add     sp, 8
+%endmacro
+
+%macro CTEXT 3                          ; y, string, colour -> DrawCentered
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawCentered
+        add     sp, 6
+%endmacro
+
+%macro DEC 5                            ; x, y, value, digits, colour -> DrawDecimal
+        push    word %5
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawDecimal
+        add     sp, 10
+%endmacro
+
+%macro SPRITE 4                         ; x, y, sprite, flags -> DrawSprite
+        push    word %4
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawSprite
+        add     sp, 8
+%endmacro
+
+%macro TILE 3                           ; x, y, tile code -> DrawTile
+        push    word %3
+        push    word %2
+        push    word %1
+        call    DrawTile
+        add     sp, 6
+%endmacro
+
+%macro SETSTATE 1                       ; new state -> SetState
+        push    word %1
+        call    SetState
+        add     sp, 2
+%endmacro
+
+%macro KEY 1                            ; scan code -> AL = 1 on a fresh press
+        push    word %1
+        call    KeyPressed
+        add     sp, 2
+        cmp     al, 0
+%endmacro
+
 start:
         cli
         mov     ax, cs
@@ -167,10 +240,16 @@ start:
         call    InitMap
         call    ResetLevelState
 
-        ; Install hardware keyboard and timer handlers (Modules 7 & 8)
+        ; Install hardware keyboard and timer handlers
         call    InstallKeyboard
         call    InstallTimer
+        push    word PIT_DIVISOR
+        call    SetTimerRate
+        add     sp, 2
         call    GameLoop
+        push    word 0                  ; 0 = normal 18.2 Hz
+        call    SetTimerRate
+        add     sp, 2
         call    RestoreTimer
         call    RestoreKeyboard
 
@@ -183,105 +262,79 @@ start:
 ; =====================================================================
 ; MODULE 2 - TEST SCREEN
 ; =====================================================================
+; ------------------------------------------
+; PutPixel
+; Purpose: Draws one pixel in the frame buffer.
+; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=colour
+; Outputs: One pixel written
+; Registers changed: None
+; ------------------------------------------
+PutPixel:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    di
+        push    es
+
+        cmp     word [bp+4], SCREEN_W       ; skip if off screen
+        jae     .done
+        cmp     word [bp+6], SCREEN_H
+        jae     .done
+
+        mov     ax, [frame_seg]
+        mov     es, ax
+        mov     di, [bp+6]
+        mov     ax, di
+        shl     di, 8                       ; y * 256
+        shl     ax, 6                       ; y * 64
+        add     di, ax                      ; y * 320
+        add     di, [bp+4]
+        mov     al, [bp+8]
+        mov     [es:di], al
+.done:
+        pop     es
+        pop     di
+        pop     ax
+        pop     bp
+        ret
+
+
+; ------------------------------------------
+; ShowTestScreen
+; Purpose: Shows 16 colour boxes and a pixel line (press T on the title).
+; Inputs: None
+; Outputs: Test picture in the frame buffer
+; Registers changed: None
+; ------------------------------------------
 ShowTestScreen:
-        ; Sky
-        mov     ax, VIDEO_SEG
-        mov     es, ax
-        xor     di, di
-        mov     cx, 64000
-        mov     al, 09h
-        rep     stosb
-
-        ; Ground
-        mov     di, 176 * 320
-        mov     cx, 320 * 24
-        mov     al, 06h
-        rep     stosb
-
-        ; Green line on ground
-        mov     di, 176 * 320
-        mov     cx, 320 * 2
-        mov     al, 02h
-        rep     stosb
-
-        ; 8 colour swatches
-        mov     bx, 16
-        mov     dx, 60
-
-.swatch_loop:
-        cmp     bx, 272
-        jge     .draw_cross
-
-        mov     bp, 40
-        mov     si, dx
-
-.swatch_row:
-        mov     ax, si
-        mov     cx, 320
-        mul     cx
-        add     ax, bx
-        mov     di, ax
-
+        push    ax
+        push    bx
         push    cx
-        mov     cx, 32
-        mov     al, 04h
 
-        cmp     bx, 16
-        je      .do_draw
-        cmp     bx, 48
-        jne     .c2
-        mov     al, 02h
-        jmp     .do_draw
-.c2:    cmp     bx, 80
-        jne     .c3
-        mov     al, 04h
-        jmp     .do_draw
-.c3:    cmp     bx, 112
-        jne     .c4
-        mov     al, 0Eh
-        jmp     .do_draw
-.c4:    cmp     bx, 144
-        jne     .c5
-        mov     al, 06h
-        jmp     .do_draw
-.c5:    cmp     bx, 176
-        jne     .c6
-        mov     al, 0Eh
-        jmp     .do_draw
-.c6:    cmp     bx, 208
-        jne     .c7
-        mov     al, 0Fh
-        jmp     .do_draw
-.c7:    mov     al, 0Eh
+        call    ClearFrame
+        xor     cx, cx                      ; CX = colour number
+        mov     bx, 32                      ; BX = X of the box
+.box:
+        FILL    bx, 60, 14, 40, cx
+        add     bx, 16
+        inc     cx
+        cmp     cx, 16
+        jb      .box
 
-.do_draw:
-        rep     stosb
+        mov     bx, 32
+.dot:
+        push    word 0Fh
+        push    word 120
+        push    bx
+        call    PutPixel
+        add     sp, 6
+        add     bx, 2
+        cmp     bx, 288
+        jb      .dot
+
         pop     cx
-
-        inc     si
-        dec     bp
-        jnz     .swatch_row
-
-        add     bx, 32
-        jmp     .swatch_loop
-
-.draw_cross:
-        mov     di, (130 * 320) + 150
-        mov     cx, 21
-        mov     al, 04h
-        rep     stosb
-
-        mov     di, (120 * 320) + 160
-        mov     cx, 21
-        mov     al, 04h
-.v_line:
-        stosb
-        add     di, 319
-        dec     cx
-        jnz     .v_line
-
-        mov     ax, cs
-        mov     es, ax
+        pop     bx
+        pop     ax
         ret
 
 
@@ -372,23 +425,23 @@ InitMap:
         mov byte [level_original+328], 11
         mov byte [level_original+275], 11
         mov byte [level_original+342], 11
-        mov byte [level_original+287], 11
+        mov byte [level_original+347], 11
         mov byte [level_original+350], 11
 
         ; Four ascending stair steps
+        mov byte [level_original+591], 10
+
+        mov byte [level_original+532], 10
+        mov byte [level_original+592], 10
+
+        mov byte [level_original+473], 10
+        mov byte [level_original+533], 10
+        mov byte [level_original+593], 10
+
+        mov byte [level_original+414], 10
+        mov byte [level_original+474], 10
+        mov byte [level_original+534], 10
         mov byte [level_original+594], 10
-
-        mov byte [level_original+535], 10
-        mov byte [level_original+595], 10
-
-        mov byte [level_original+476], 10
-        mov byte [level_original+536], 10
-        mov byte [level_original+596], 10
-
-        mov byte [level_original+417], 10
-        mov byte [level_original+477], 10
-        mov byte [level_original+537], 10
-        mov byte [level_original+597], 10
 
         ; Seven-tile flag pole
         mov byte [level_original+178], 12
@@ -532,16 +585,34 @@ DrawTile:
         mov ax, [frame_seg]
         mov es, ax
 
-        xor bx, bx
-        mov bl, [bp+8]
-        mov al, [tile_colors+bx]
+        ; SI = tile_gfx + code * 256 + number of columns cut off on the left
+        mov bx, si
+        sub bx, [bp+4]
+        xor ax, ax
+        mov al, [bp+8]
+        shl ax, 8
+        add ax, bx
+        add ax, tile_gfx
+        mov si, ax
 
         mov bx, TILE_SIZE
 .tile_row_loop:
         mov cx, dx
-        rep stosb
+        push si
+        push di
+.pixel_loop:
+        mov al, [si]
+        cmp al, 0                       ; 0 = see-through
+        je .skip_pixel
+        mov [es:di], al
+.skip_pixel:
+        inc si
+        inc di
+        loop .pixel_loop
+        pop di
+        pop si
+        add si, TILE_SIZE
         add di, SCREEN_W
-        sub di, dx
         dec bx
         jnz .tile_row_loop
 
@@ -701,101 +772,6 @@ IsSolidTile:
 ; =====================================================================
 ; MODULE 4 - SPRITES
 ; =====================================================================
-
-; ------------------------------------------
-; DrawSpriteDemo
-; Purpose: Draws all Module 4 sprites in one row for visual verification.
-; Inputs: None
-; Outputs: Sprites drawn into frame_seg
-; Registers changed: None
-; ------------------------------------------
-DrawSpriteDemo:
-        push word 0
-        push word mario_stand
-        push word 24
-        push word 8
-        call DrawSprite
-        add sp, 8
-
-        push word 1
-        push word mario_run
-        push word 24
-        push word 32
-        call DrawSprite
-        add sp, 8
-
-        push word 0
-        push word mario_jump
-        push word 24
-        push word 56
-        call DrawSprite
-        add sp, 8
-
-        push word 0
-        push word goomba_walk
-        push word 24
-        push word 80
-        call DrawSprite
-        add sp, 8
-
-        push word 0
-        push word goomba_flat
-        push word 24
-        push word 104
-        call DrawSprite
-        add sp, 8
-
-        push word 1
-        push word koopa_walk
-        push word 24
-        push word 128
-        call DrawSprite
-        add sp, 8
-
-        push word 0
-        push word shell_sprite
-        push word 24
-        push word 152
-        call DrawSprite
-        add sp, 8
-
-        push word 0
-        push word mushroom_sprite
-        push word 24
-        push word 176
-        call DrawSprite
-        add sp, 8
-
-        push word 2
-        push word coin_sprite
-        push word 24
-        push word 200
-        call DrawSprite
-        add sp, 8
-
-        push word 4
-        push word super_stand
-        push word 24
-        push word 224
-        call DrawSprite
-        add sp, 8
-
-        push word 5
-        push word super_run
-        push word 24
-        push word 248
-        call DrawSprite
-        add sp, 8
-
-        push word 4
-        push word super_jump
-        push word 24
-        push word 272
-        call DrawSprite
-        add sp, 8
-
-        ret
-
 
 ; ------------------------------------------
 ; DrawSprite
@@ -1066,44 +1042,6 @@ DrawWorldSprite:
 
 
 ; ------------------------------------------
-; DrawEntities
-; Purpose: Draws sample world entities to verify scrolling and culling.
-; Inputs: None
-; Outputs: Demo entities drawn into frame buffer
-; Registers changed: None
-; ------------------------------------------
-DrawEntities:
-        push word 0
-        push word goomba_walk
-        push word 144
-        push word 400
-        call DrawWorldSprite
-        add sp, 8
-
-        push word 1
-        push word koopa_walk
-        push word 144
-        push word 560
-        call DrawWorldSprite
-        add sp, 8
-
-        push word 0
-        push word mushroom_sprite
-        push word 144
-        push word 700
-        call DrawWorldSprite
-        add sp, 8
-
-        push word 0
-        push word coin_sprite
-        push word 100
-        push word 600
-        call DrawWorldSprite
-        add sp, 8
-        ret
-
-
-; ------------------------------------------
 ; DrawHero
 ; Purpose: Draws Mario at his whole-pixel world position with pose
 ;          (stand, run, jump) and form (Small 16x16 / Super 16x32).
@@ -1114,9 +1052,10 @@ DrawEntities:
 DrawHero:
         push ax
         push bx
-        push cx
+        push    cx
+        push    dx
 
-        ; Blink on alternate frames while invulnerable (Section 5.7)
+        ; Blink on alternate frames while invulnerable
         cmp word [invuln_timer], 0
         je .not_blinking
         test word [invuln_timer], 1
@@ -1173,15 +1112,42 @@ DrawHero:
         add sp, 8
 
 .done:
-        pop cx
-        pop bx
-        pop ax
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
         ret
 
 
 ; =====================================================================
 ; MODULE 8 - TIMER INTERRUPT AND GAME CLOCK
 ; =====================================================================
+
+; ------------------------------------------
+; SetTimerRate
+; Purpose: Sets how often the timer interrupt happens.
+; Inputs: [BP+4] = divisor for the timer chip (0 = normal speed)
+; Outputs: Timer channel 0 reprogrammed
+; Registers changed: None
+; ------------------------------------------
+SetTimerRate:
+        push    bp
+        mov     bp, sp
+        push    ax
+
+        cli
+        mov     al, 36h                 ; channel 0, low byte then high byte
+        out     43h, al
+        mov     ax, [bp+4]
+        out     40h, al
+        mov     al, ah
+        out     40h, al
+        sti
+
+        pop     ax
+        pop     bp
+        ret
+
 
 ; ------------------------------------------
 ; InstallTimer
@@ -1238,7 +1204,7 @@ RestoreTimer:
 
 ; ------------------------------------------
 ; Int1ChHandler
-; Purpose: Increments tick_counter on every timer tick (~18.2 Hz),
+; Purpose: Increments tick_counter on every timer tick (30 Hz),
 ;          decrements game_clock once per second, and chains to old ISR.
 ; Inputs: Hardware timer interrupt
 ; Outputs: tick_counter and game_clock updated
@@ -1252,11 +1218,11 @@ Int1ChHandler:
         cmp     byte [cs:clock_running], 0
         je      .chain
 
-        ; Count 18 ticks (~1 second) to decrement 300s clock (Section 5.10)
+        ; Count 30 ticks (~1 second) to decrement 300s clock
         cmp     word [cs:game_clock], 0
         je      .chain
         inc     byte [cs:sec_ticks]
-        cmp     byte [cs:sec_ticks], 70
+cmp     byte [cs:sec_ticks], TICKS_PER_SEC
         jb      .chain
         mov     byte [cs:sec_ticks], 0
         dec     word [cs:game_clock]
@@ -1303,10 +1269,23 @@ WaitTick:
 ; =====================================================================
 
 ; ------------------------------------------
+; JumpKeyHeld
+; Purpose: Checks the jump keys (Up arrow or Space).
+; Inputs: key_state
+; Outputs: AL = 1 if a jump key is held
+; Registers changed: AL
+; ------------------------------------------
+JumpKeyHeld:
+        mov     al, [key_state+SC_UP]
+        or      al, [key_state+SC_SPACE]
+        ret
+
+
+; ------------------------------------------
 ; UpdatePhysics
 ; Purpose: Updates Mario's 8.8 horizontal and vertical velocities
 ;          (walk, run, friction, braking, ground-only jump, variable
-;          jump cut-off, gravity, max fall speed) per Section 5.2.
+;          jump cut-off, gravity, max fall speed)
 ; Inputs: key_state, hero_vx, hero_vy, on_ground, space_was_down
 ; Outputs: hero_vx, hero_vy, hero_flip, hero_moving, on_ground updated
 ; Registers changed: None
@@ -1398,7 +1377,7 @@ UpdatePhysics:
         mov     [hero_vx], ax
 
         ; Jump on Space (39h) only when standing on solid ground (no double jump)
-        mov     al, [key_state+SC_SPACE]
+        call    JumpKeyHeld
         cmp     al, 0
         je      .space_released
 
@@ -1421,7 +1400,7 @@ UpdatePhysics:
         mov     word [hero_vy], FP_JUMP_CUTOFF
 
 .update_gravity:
-        mov     al, [key_state+SC_SPACE]
+        call    JumpKeyHeld
         mov     [space_was_down], al
 
         mov     ax, [hero_vy]
@@ -1474,7 +1453,7 @@ UpdateCollision:
         push    cx
         push    dx
 
-        ; Record previous frame's foot Y for stomp check (Section 5.6)
+        ; Record previous frame's foot Y for stomp check
         call    GetHeroHeight
         mov     bx, [hero_y]
         shr     bx, 8
@@ -1529,6 +1508,18 @@ UpdateCollision:
         call    IsSolidTile
         jc      .snap_right_wall
 
+        cmp     byte [hero_form], 0     ; Super Mario also checks his middle
+        je      .right_feet
+        mov     dx, [hero_y]
+        shr     dx, 8
+        add     dx, 16
+        push    dx
+        push    cx
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jc      .snap_right_wall
+.right_feet:
         call    GetHeroHeight
         mov     dx, [hero_y]
         shr     dx, 8
@@ -1566,6 +1557,18 @@ UpdateCollision:
         call    IsSolidTile
         jc      .snap_left_wall
 
+        cmp     byte [hero_form], 0     ; Super Mario also checks his middle
+        je      .left_feet
+        mov     dx, [hero_y]
+        shr     dx, 8
+        add     dx, 16
+        push    dx
+        push    cx
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jc      .snap_left_wall
+.left_feet:
         call    GetHeroHeight
         mov     dx, [hero_y]
         shr     dx, 8
@@ -1593,16 +1596,22 @@ UpdateCollision:
         ; STEP 2: VERTICAL AXIS MOVEMENT & TILE COLLISION
         ; =============================================================
         mov     ax, [hero_y]
+        cmp     word [hero_vy], 0
+        jge     .move_down
+        add     ax, [hero_vy]           ; moving up (vy is negative)
+        jc      .store_y                ; carry = did not pass the top
+        xor     ax, ax                  ; stop at the top of the screen
+        mov     word [hero_vy], 0
+        jmp     .store_y
+.move_down:
         add     ax, [hero_vy]
+.store_y:
         mov     [hero_y], ax
 
-        ; Pit death check using feet Y >= LEVEL_H_PX (192)
-        call    GetHeroHeight
-        mov     dx, [hero_y]
-        shr     dx, 8
-        add     dx, ax
-        cmp     dx, LEVEL_H_PX
-        jge     near .pit_death
+        ; Pit: Mario's TOP is below the map
+        shr     ax, 8
+        cmp     ax, LEVEL_H_PX
+        jae     near .pit_death
 
         cmp     word [hero_vy], 0
         jl      .rising_head_check
@@ -1651,6 +1660,17 @@ UpdateCollision:
 .rising_head_check:
         mov     dx, [hero_y]
         shr     dx, 8
+
+        ; centre of the head first, then the two sides
+        mov     cx, [hero_x]
+        sar     cx, 4
+        add     cx, 8
+        push    dx
+        push    cx
+        call    GetTile
+        add     sp, 4
+        call    IsSolidTile
+        jc      .hit_ceiling
 
         mov     cx, [hero_x]
         sar     cx, 4
@@ -1774,7 +1794,7 @@ RectOverlap:
 ; CheckStompOrHurt
 ; Purpose: Given an overlapping enemy rectangle, decides whether Mario
 ;          stomps it (moving down & prev_feet_y <= enemy upper half)
-;          or gets hurt (Section 5.6).
+;          or gets hurt.
 ; Inputs: [BP+4]=enemy_x, [BP+6]=enemy_y, [BP+8]=enemy_h
 ; Outputs: AL = 1 if stomp (Mario bounces, stomp_chain++), AL = 0 if hurt
 ; Registers changed: AL
@@ -1784,8 +1804,11 @@ CheckStompOrHurt:
         mov     bp, sp
         push    bx
 
+        cmp     byte [stomped_now], 0   ; already stomped one this frame
+        jne     .check_height
         cmp     word [hero_vy], 0
         jle     .hurt
+.check_height:
 
         mov     ax, [bp+6]
         mov     bx, [bp+8]
@@ -1797,6 +1820,7 @@ CheckStompOrHurt:
         mov     word [hero_vy], FP_STOMP_BOUNCE
         mov     byte [on_ground], 0
         inc     byte [stomp_chain]
+        mov     byte [stomped_now], 1
         mov     al, 1
         jmp     .done
 
@@ -1842,7 +1866,6 @@ GetHeroY:
 ; ------------------------------------------
 ; AddScore
 ; Purpose: Adds points to the 32-bit score (ADD/ADC), clamped to 999999.
-;          Small version for Modules 11 and 12; Module 13 extends it.
 ; Inputs: [BP+4] = points
 ; Outputs: score_lo, score_hi
 ; Registers changed: None
@@ -2332,7 +2355,7 @@ UpdateEnemies:
 
 ; ------------------------------------------
 ; HeroVsEnemies
-; Purpose: Mario against every enemy (Sections 5.5 to 5.7): stomp with
+; Purpose: Mario against every enemy: stomp with
 ;          chain points, hurt (Super shrinks, Small dies), kick a shell.
 ; Inputs: enemy_table, hero state
 ; Outputs: Enemy states, score, lives, hero_form, hero_hp, hero_dead
@@ -2344,6 +2367,7 @@ HeroVsEnemies:
         push    dx
         push    si
 
+        mov     byte [stomped_now], 0
         mov     bx, enemy_table
 .next_enemy:
         mov     ax, [bx+E_STATE]
@@ -2405,7 +2429,8 @@ HeroVsEnemies:
 .one_up:
         call    AddLife
 .rewarded:
-        cmp     byte [key_state+SC_SPACE], 0
+        call    JumpKeyHeld
+        cmp     al, 0
         je      .bounce_done
         mov     word [hero_vy], FP_STOMP_BOUNCE_HI
 .bounce_done:
@@ -2732,7 +2757,7 @@ HeroVsMushrooms:
 
 ; ------------------------------------------
 ; ProcessBlockHit
-; Purpose: Reacts to the block Mario hit with his head (set by Module 10):
+; Purpose: Reacts to the block Mario hit with his head:
 ;          brick (Super breaks it, +50), "?" coin (+200), "?" mushroom.
 ;          Changes only the working map.
 ; Inputs: hit_block_code, hit_block_col, hit_block_row, hero_form
@@ -3031,70 +3056,33 @@ ScoreToDecimal:
         push    cx
         push    dx
         push    si
+        push    di
 
         mov     dx, [score_hi]
         mov     ax, [score_lo]
-
+        mov     bx, 10
         mov     si, digit_buf + 5
         mov     cx, 6
 .loop:
-        mov     bx, 10
-        div     bx
+        push    ax                      ; keep the low word
+        mov     ax, dx
+        xor     dx, dx
+        div     bx                      ; divide the high word first
+        mov     di, ax
+        pop     ax
+        div     bx                      ; then remainder:low word
         add     dl, '0'
         mov     [si], dl
         dec     si
-        xor     dx, dx
-        dec     cx
-        jnz     .loop
+        mov     dx, di                  ; DX:AX = new quotient
+        loop    .loop
 
+        pop     di
         pop     si
         pop     dx
         pop     cx
         pop     bx
         pop     ax
-        ret
-
-
-; ------------------------------------------
-; ByteToDecimal2
-; Purpose: AL (0..255) -> 2 ASCII digits into [SI], [SI+1].
-; Inputs: AL = value, SI = destination
-; Outputs: 2 ASCII digits written
-; Registers changed: AX, DX
-; ------------------------------------------
-ByteToDecimal2:
-        xor     ah, ah
-        mov     dl, 10
-        div     dl
-        add     ah, '0'
-        add     al, '0'
-        mov     [si+1], ah
-        mov     [si], al
-        ret
-
-
-; ------------------------------------------
-; WordToDecimal3
-; Purpose: AX (0..999) -> 3 ASCII digits into [SI], [SI+1], [SI+2].
-; Inputs: AX = value, SI = destination
-; Outputs: 3 ASCII digits written
-; Registers changed: AX, BX, DX
-; ------------------------------------------
-WordToDecimal3:
-        mov     bx, 100
-        xor     dx, dx
-        div     bx
-        add     al, '0'
-        mov     [si], al
-        mov     ax, dx
-
-        mov     bx, 10
-        xor     dx, dx
-        div     bx
-        add     al, '0'
-        mov     [si+1], al
-        add     dl, '0'
-        mov     [si+2], dl
         ret
 
 
@@ -3127,269 +3115,79 @@ DrawHeart:
 
 ; ------------------------------------------
 ; DrawHUD
-; Purpose: Draws the one-row HUD every frame.
-;   Layout: S:000000 C:07 T:300 L:3 <3><3>
-; Inputs: score_hi, score_lo, coins, game_clock, lives, hero_hp
+; Purpose: Draws the HUD in the top 16 pixels.
+;          Row 1: SCORE, COINS, WORLD.  Row 2: LIVES, hearts, TIME.
+; Inputs: score, coins, lives, hero_hp, game_clock
 ; Outputs: HUD drawn into frame buffer
 ; Registers changed: None
 ; ------------------------------------------
 DrawHUD:
         push    ax
-        push    bx
-        push    cx
-        push    dx
-        push    si
 
-        ; ================= ROW 1 =================
-        ; ---- SCORE ----
-        push    word HUD_COLOR
-        push    word 'S' - 'A' + 12
-        push    word HUD_Y1
-        push    word HUD_X_SCORE
-        call    DrawChar
-        add     sp, 8
-
-        push    word HUD_COLOR
-        push    word 10                 ; ':'
-        push    word HUD_Y1
-        push    word HUD_X_SCORE + 8
-        call    DrawChar
-        add     sp, 8
-
+        TEXT    4, 0, s_score, 0Fh
         call    ScoreToDecimal
-        push    word HUD_COLOR
+        push    word 0Fh
         push    word 6
         push    word digit_buf
-        push    word HUD_Y1
-        push    word HUD_X_SCORE + 20
+        push    word 0
+        push    word 52
         call    DrawNumber
         add     sp, 10
 
-        ; ---- COINS ----
-        push    word HUD_COLOR
-        push    word 'C' - 'A' + 12
-        push    word HUD_Y1
-        push    word HUD_X_COINS
-        call    DrawChar
-        add     sp, 8
-
-        push    word HUD_COLOR
-        push    word 10                 ; ':'
-        push    word HUD_Y1
-        push    word HUD_X_COINS + 8
-        call    DrawChar
-        add     sp, 8
-
+        TEXT    120, 0, s_coins, 0Fh
+        TEXT    168, 0, s_times, 0Fh
+        xor     ax, ax
         mov     al, [coins]
-        mov     si, coin_buf
-        call    ByteToDecimal2
-        push    word HUD_COLOR
-        push    word 2
-        push    word coin_buf
-        push    word HUD_Y1
-        push    word HUD_X_COINS + 20
-        call    DrawNumber
-        add     sp, 10
+        DEC     176, 0, ax, 2, 0Fh
 
-        ; ---- TIME ----
-        push    word HUD_COLOR
-        push    word 'T' - 'A' + 12
-        push    word HUD_Y1
-        push    word HUD_X_TIME
-        call    DrawChar
-        add     sp, 8
+        TEXT    240, 0, s_world, 0Fh
 
-        push    word HUD_COLOR
-        push    word 10                 ; ':'
-        push    word HUD_Y1
-        push    word HUD_X_TIME + 8
-        call    DrawChar
-        add     sp, 8
-
-        mov     ax, [game_clock]
-        cmp     ax, 999
-        jbe     .time_ok
-        mov     ax, 999
-.time_ok:
-        mov     si, time_buf
-        call    WordToDecimal3
-        push    word HUD_COLOR
-        push    word 3
-        push    word time_buf
-        push    word HUD_Y1
-        push    word HUD_X_TIME + 20
-        call    DrawNumber
-        add     sp, 10
-
-
-        ; ================= ROW 2 =================
-        ; ---- LIVES ----
-        push    word HUD_COLOR
-        push    word 'L' - 'A' + 12
-        push    word HUD_Y2
-        push    word HUD_X_LIVES
-        call    DrawChar
-        add     sp, 8
-
-        push    word HUD_COLOR
-        push    word 10                 ; ':'
-        push    word HUD_Y2
-        push    word HUD_X_LIVES + 8
-        call    DrawChar
-        add     sp, 8
-
+        TEXT    4, 8, s_lives, 0Fh
+        TEXT    52, 8, s_times, 0Fh
+        xor     ax, ax
         mov     al, [lives]
-        mov     si, lives_buf
-        call    ByteToDecimal2
-        push    word HUD_COLOR
-        push    word 1
-        push    word lives_buf + 1
-        push    word HUD_Y2
-        push    word HUD_X_LIVES + 20
-        call    DrawNumber
-        add     sp, 10
+        DEC     60, 8, ax, 2, 0Fh
 
-          ; ---- HP hearts ----
-        mov     al, [hero_hp]
-        cmp     al, 0
-        je      .h0
-        cmp     al, 1
-        je      .h1
-        
-        ; 2 hearts filled
-        push    word HUD_Y2             ; Y = 12
-        push    word 80                 ; X = 80 (Hardcoded)
-        push    word 1
+        xor     ax, ax                  ; first heart: filled if HP >= 1
+        cmp     byte [hero_hp], 1
+        jb      .heart1
+        inc     ax
+.heart1:
+        push    ax
+        push    word 8
+        push    word 120
         call    DrawHeart
         add     sp, 6
-        push    word HUD_Y2             ; Y = 12
-        push    word 90                 ; X = 90 (Hardcoded)
-        push    word 1
-        call    DrawHeart
-        add     sp, 6
-        jmp     .hp_done
-.h1:
-        push    word HUD_Y2             ; Y = 12
-        push    word 80                 ; X = 80
-        push    word 1
-        call    DrawHeart
-        add     sp, 6
-        push    word HUD_Y2             ; Y = 12
-        push    word 90                 ; X = 90
-        push    word 0
-        call    DrawHeart
-        add     sp, 6
-        jmp     .hp_done
-.h0:
-        push    word HUD_Y2             ; Y = 12
-        push    word 80                 ; X = 80
-        push    word 0
-        call    DrawHeart
-        add     sp, 6
-        push    word HUD_Y2             ; Y = 12
-        push    word 90                 ; X = 90
-        push    word 0
-        call    DrawHeart
-        add     sp, 6
-.hp_done:
 
-        pop     si
-        pop     dx
-        pop     cx
-        pop     bx
+        xor     ax, ax                  ; second heart: filled if HP = 2
+        cmp     byte [hero_hp], 2
+        jb      .heart2
+        inc     ax
+.heart2:
+        push    ax
+        push    word 8
+        push    word 130
+        call    DrawHeart
+        add     sp, 6
+
+        TEXT    240, 8, s_time, 0Fh
+        DEC     280, 8, [game_clock], 3, 0Fh
+
         pop     ax
         ret
 
 ; =====================================================================
-; MODULE 14 - GAME STATES, SCREENS AND MENUS
+; MODULES 14 AND 15 - STATES, SCREENS, WIN, LOSE AND RESTART
 ; =====================================================================
 
-; Each macro below only expands to the usual push / call / add sp lines.
-%macro BOX 5                            ; x, y, width, height, colour -> FillBox
-        push    word %5
-        push    word %4
-        push    word %3
-        push    word %2
-        push    word %1
-        call    FillBox
-        add     sp, 10
-%endmacro
-
-%macro FRAME 5                          ; x, y, width, height, colour -> DrawBorder
-        push    word %5
-        push    word %4
-        push    word %3
-        push    word %2
-        push    word %1
-        call    DrawBorder
-        add     sp, 10
-%endmacro
-
-%macro TEXT 4                           ; x, y, string, colour -> DrawString
-        push    word %4
-        push    word %3
-        push    word %2
-        push    word %1
-        call    DrawString
-        add     sp, 8
-%endmacro
-
-%macro CTEXT 3                          ; y, string, colour -> DrawCentered
-        push    word %3
-        push    word %2
-        push    word %1
-        call    DrawCentered
-        add     sp, 6
-%endmacro
-
-%macro DEC 5                            ; x, y, value, digits, colour -> DrawDecimal
-        push    word %5
-        push    word %4
-        push    word %3
-        push    word %2
-        push    word %1
-        call    DrawDecimal
-        add     sp, 10
-%endmacro
-
-%macro SPRITE 4                         ; x, y, sprite, flags -> DrawSprite
-        push    word %4
-        push    word %3
-        push    word %2
-        push    word %1
-        call    DrawSprite
-        add     sp, 8
-%endmacro
-
-%macro TILE 3                           ; x, y, tile code -> DrawTile
-        push    word %3
-        push    word %2
-        push    word %1
-        call    DrawTile
-        add     sp, 6
-%endmacro
-
-%macro SETSTATE 1                       ; new state -> SetState
-        push    word %1
-        call    SetState
-        add     sp, 2
-%endmacro
-
-%macro KEY 1                            ; scan code -> AL = 1 on a fresh press
-        push    word %1
-        call    KeyPressed
-        add     sp, 2
-        cmp     al, 0
-%endmacro
-
 ; ------------------------------------------
-; FillBox
+; FillRect
 ; Purpose: Fills a rectangle in the frame buffer with one colour.
 ; Inputs: [BP+4]=X, [BP+6]=Y, [BP+8]=width, [BP+10]=height, [BP+12]=colour
 ; Outputs: Pixels written to frame_seg
 ; Registers changed: None
 ; ------------------------------------------
-FillBox:
+FillRect:
         push    bp
         mov     bp, sp
         push    ax
@@ -3441,16 +3239,16 @@ DrawBorder:
         push    ax
         push    bx
 
-        BOX     [bp+4], [bp+6], [bp+8], 2, [bp+12]          ; top
+        FILL     [bp+4], [bp+6], [bp+8], 2, [bp+12]          ; top
         mov     ax, [bp+6]
         add     ax, [bp+10]
         sub     ax, 2
-        BOX     [bp+4], ax, [bp+8], 2, [bp+12]              ; bottom
-        BOX     [bp+4], [bp+6], 2, [bp+10], [bp+12]         ; left
+        FILL     [bp+4], ax, [bp+8], 2, [bp+12]              ; bottom
+        FILL     [bp+4], [bp+6], 2, [bp+10], [bp+12]         ; left
         mov     bx, [bp+4]
         add     bx, [bp+8]
         sub     bx, 2
-        BOX     bx, [bp+6], 2, [bp+10], [bp+12]             ; right
+        FILL     bx, [bp+6], 2, [bp+10], [bp+12]             ; right
 
         pop     bx
         pop     ax
@@ -3694,7 +3492,7 @@ NewGame:
 
 ; ------------------------------------------
 ; DrawWorld
-; Purpose: Draws the level, items, enemies, Mario and the HUD (frame order 9).
+; Purpose: Draws the level, items, enemies, Mario and the HUD.
 ; Inputs: Game state
 ; Outputs: Frame buffer holds the playing screen
 ; Registers changed: None
@@ -3706,7 +3504,7 @@ DrawWorld:
         call    DrawEnemies
         call    DrawHero
         call    DrawHUD
-        BOX     0, 192, SCREEN_W, 8, 0      ; bottom 8 pixels stay black
+        FILL     0, 192, SCREEN_W, 8, 0      ; bottom 8 pixels stay black
         ret
 
 
@@ -3723,7 +3521,7 @@ DrawTitleScreen:
         push    cx
 
         call    ClearFrame
-        BOX     0, 192, SCREEN_W, 8, 0
+        FILL     0, 192, SCREEN_W, 8, 0
 
         xor     cx, cx                  ; top and bottom brick rows
 .cols:
@@ -3761,7 +3559,7 @@ DrawTitleScreen:
         CTEXT   34, s_title, 04h
         CTEXT   52, s_engine, 0Fh
 
-        BOX     104, 84, 112, 44, 0         ; menu box
+        FILL     104, 84, 112, 44, 0         ; menu box
         FRAME   104, 84, 112, 44, 0Fh
 
         mov     ax, 0Fh                 ; yellow = selected
@@ -3798,7 +3596,7 @@ DrawTitleScreen:
 ; Registers changed: None
 ; ------------------------------------------
 DrawPauseBox:
-        BOX     88, 72, 144, 56, 0
+        FILL     88, 72, 144, 56, 0
         FRAME   88, 72, 144, 56, 0Fh
         CTEXT   84, s_paused, 0Eh
         CTEXT   106, s_resume, 0Fh
@@ -3815,7 +3613,7 @@ DrawPauseBox:
 DrawLifeLostScreen:
         push    ax
 
-        BOX     0, 0, SCREEN_W, SCREEN_H, 0
+        FILL     0, 0, SCREEN_W, SCREEN_H, 0
         CTEXT   56, s_world, 0Fh
         SPRITE  112, 84, mario_stand, 1
         TEXT    144, 88, s_times, 0Fh
@@ -3838,7 +3636,7 @@ DrawLifeLostScreen:
 DrawLevelDoneScreen:
         push    ax
 
-        BOX     0, 0, SCREEN_W, SCREEN_H, 01h
+        FILL     0, 0, SCREEN_W, SCREEN_H, 01h
         FRAME   24, 24, 272, 152, 0Eh
         CTEXT   40, s_complete, 0Eh
 
@@ -3880,7 +3678,7 @@ DrawLevelDoneScreen:
 DrawGameOverScreen:
         push    ax
 
-        BOX     0, 0, SCREEN_W, SCREEN_H, 0
+        FILL     0, 0, SCREEN_W, SCREEN_H, 0
         FRAME   32, 32, 256, 136, 04h
         CTEXT   64, s_game_over, 04h
 
@@ -4012,6 +3810,11 @@ StateTitle:
         SETSTATE ST_EXIT
         jmp     .done
 .draw:
+        cmp     byte [key_state+SC_T], 0
+        je      .title
+        call    ShowTestScreen          ; hold T to see the colour test
+        jmp     .done
+.title:
         call    DrawTitleScreen
 .done:
         pop     ax
@@ -4020,7 +3823,7 @@ StateTitle:
 
 ; ------------------------------------------
 ; StatePlaying
-; Purpose: PLAYING: one frame in the order of Section 5.13. P pauses,
+; Purpose: PLAYING: one frame in the order P pauses,
 ;          Esc returns to the title, death and the flag change the state.
 ; Inputs: Keys, game state
 ; Outputs: World updated and drawn, state may change
@@ -4201,7 +4004,7 @@ StateWin:
         call    DrawHero
 .hidden:
         call    DrawHUD
-        BOX     0, 192, SCREEN_W, 8, 0
+        FILL     0, 192, SCREEN_W, 8, 0
 .done:
         pop     dx
         pop     bx
@@ -4419,7 +4222,7 @@ map_col         dw 0
 map_start       dw 0
 map_off         dw 0
 
-; --- frame buffer / timer / clock (Module 8)
+; --- frame buffer / timer / clock
 frame_seg       dw 0
 old_int1c_off   dw 0
 old_int1c_seg   dw 0
@@ -4428,7 +4231,7 @@ last_tick       dw 0
 sec_ticks       db 0
 game_clock      dw 300
 
-; --- hero (Modules 9 & 10)
+; --- hero
 hero_x          dw HERO_START_X << 4    ; 12.4 fixed-point world X (960 px does not fit 8.8)
 hero_y          dw HERO_START_Y << 8    ; 8.8 fixed-point world Y (read unsigned)
 hero_vx         dw 0                    ; 8.8 fixed-point horizontal velocity
@@ -4440,6 +4243,7 @@ hero_form       db 0                    ; 0 = Small Mario, 1 = Super Mario
 hero_hp         db 1
 invuln_timer    dw 0
 stomp_chain     db 0
+stomped_now     db 0
 hero_dead       db 0
 level_won       db 0
 space_was_down  db 0
@@ -4449,13 +4253,13 @@ hit_block_row   db 0
 hit_block_code  db 0
 anim_cnt        db 0
 
-; --- score / coins / lives (used from Module 12 on, Module 13 builds on them)
+; --- score / coins / lives
 score_lo        dw 0
 score_hi        dw 0
 coins           db 0
 lives           db 3
 
-; --- enemies (Module 11)
+; --- enemies
 enemy_table:
         times ENEMY_COUNT * ENEMY_SIZE db 0
 enemy_table_end:
@@ -4470,7 +4274,7 @@ enemy_init:                             ; type, world X, Y (pixels)
 
 stomp_points    dw 100, 200, 400, 500, 800, 1000, 2000, 4000, 5000, 8000
 
-; --- mushrooms and coin scan (Module 12)
+; --- mushrooms and coin scan
 mush_table:
         times MUSH_COUNT * MUSH_SIZE db 0
 mush_table_end:
@@ -4483,10 +4287,229 @@ old_int9_off    dw 0
 old_int9_seg    dw 0
 key_state       times 128 db 0
 
-; One VGA colour for each tile code (0 to 12)
-tile_colors:
-        db 09h, 06h, 04h, 0Eh, 0Eh, 06h, 02h
-        db 02h, 02h, 02h, 04h, 0Eh, 07h
+; Tile pictures: 16 x 16 bytes for each tile code 0 to 12 (0 = see-through)
+tile_gfx:
+; sky
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+; ground
+        db 0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah,0Ah
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h
+        db 0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh
+        db 0BAh,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h
+        db 0BAh,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h
+        db 0BAh,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h
+        db 0BAh,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+        db 0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+        db 06h,06h,06h,06h,06h,06h,06h,06h,0BAh,06h,06h,06h,06h,06h,06h,06h
+; brick
+        db 2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 2Ah,2Ah,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,2Ah,2Ah,2Ah
+        db 06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h
+        db 06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 2Ah,2Ah,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,2Ah,2Ah,2Ah
+        db 06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h
+        db 06h,06h,06h,10h,06h,06h,06h,06h,06h,06h,06h,10h,06h,06h,06h,06h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; coin_block
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; mushroom_block
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,0Fh,0Fh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,2Ah,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,2Ah,10h
+        db 10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; empty_block
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,06h,10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h,06h,10h
+        db 10h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; pipe_top_left
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,02h,02h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; pipe_top_right
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; pipe_left
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+        db 00h,00h,10h,02h,02h,0Ah,0Ah,0Ah,0Ah,0Ah,02h,02h,02h,02h,02h,02h
+; pipe_right
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+        db 02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,10h,00h,00h
+; stair
+        db 2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,0BAh,0BAh,0BAh,10h
+        db 2Ah,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,10h
+        db 2Ah,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,10h
+        db 2Ah,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,0BAh,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+; coin
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,2Ah,2Ah,2Ah,2Ah,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,2Ah,2Ah,0Eh,0Eh,2Ah,2Ah,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,2Ah,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h,00h
+        db 00h,00h,00h,00h,2Ah,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h,00h
+        db 00h,00h,00h,2Ah,0Eh,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h
+        db 00h,00h,00h,2Ah,0Eh,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h
+        db 00h,00h,00h,2Ah,0Eh,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h
+        db 00h,00h,00h,2Ah,0Eh,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h
+        db 00h,00h,00h,2Ah,0Eh,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h
+        db 00h,00h,00h,2Ah,0Eh,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h
+        db 00h,00h,00h,00h,2Ah,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h,00h
+        db 00h,00h,00h,00h,2Ah,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,2Ah,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,2Ah,2Ah,0Eh,0Eh,2Ah,2Ah,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,2Ah,2Ah,2Ah,2Ah,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+; flag_pole
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,0Fh,07h,00h,00h,00h,00h,00h,00h,00h
 
 ; sprite drawing work variables
 sprite_x          dw 0
@@ -4501,11 +4524,8 @@ sprite_screen_y   dw 0
 sprite_dest       dw 0
 sprite_pixel      db 0
 
-; --- Module 13: HUD digits, font, strings
+; --- HUD digits, font, strings
 digit_buf       times 6 db '0'
-coin_buf        times 2 db '0'
-time_buf        times 3 db '0'
-lives_buf       db '0'
 
 ; 8x8 font: glyph 0..9 = digits, 10 = ':', 11 = blank, 12..37 = 'A'..'Z', 38 = heart, 39 '-', 40 '>', 41 '+'
 font_8x8:
@@ -4552,7 +4572,7 @@ font_8x8:
         db 60h,30h,18h,0Ch,18h,30h,60h,00h      ; 40 '>'
         db 00h,18h,18h,7Eh,18h,18h,00h,00h      ; 41 '+'
 
-; --- Module 14: game states and screens
+; --- game states and screens
 game_state      db ST_TITLE
 menu_sel        db 0                    ; 0 = START GAME, 1 = EXIT
 clock_running   db 0                    ; the timer handler only counts when 1
@@ -4573,7 +4593,9 @@ s_engine        db 'E N G I N E', 0
 s_start         db 'START GAME', 0
 s_exit          db 'EXIT', 0
 s_cursor        db '>', 0
-s_team          db 'GROUP 00 ALI SARA HAMZA', 0     ; edit: your group and names
+s_team          db 'GROUP: HAMZA FAROOQ DANIYAL', 0
+s_score         db 'SCORE', 0
+s_lives         db 'LIVES', 0
 s_paused        db 'P A U S E D', 0
 s_resume        db 'PRESS P TO RESUME', 0
 s_world         db 'WORLD 1-1', 0
@@ -4591,77 +4613,77 @@ s_enter_cont    db 'PRESS ENTER TO CONTINUE', 0
 s_enter_title   db 'PRESS ENTER FOR THE TITLE', 0
 
 ; ==========================================
-; MODULE 4 SPRITE DATA
+; SPRITE DATA
 ; ==========================================
 
 mario_stand:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,00h,00h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,00h,00h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,03h,0Bh,0Bh,03h,03h,03h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,03h,0Bh,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,0Eh,0Eh,03h,03h,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
+        db 00h,00h,00h,10h,42h,42h,42h,42h,42h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,00h,42h,10h,42h,42h,42h,42h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,42h,42h,42h,42h,42h,42h,06h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,42h,42h,42h,42h,42h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h
+        db 00h,00h,00h,42h,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,42h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,06h,06h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,10h,10h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,10h,10h,10h,00h,00h,10h,10h,10h,10h,00h,00h,00h
 mario_run:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,04h,04h,00h,00h,00h,00h,04h,04h,00h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,00h,00h,00h,00h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,03h,0Bh,0Bh,03h,03h,03h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,03h,0Bh,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,0Eh,0Eh,03h,03h,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
+        db 00h,00h,00h,10h,42h,42h,42h,42h,42h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,00h,42h,10h,42h,42h,42h,42h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,42h,42h,42h,42h,42h,42h,06h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,42h,42h,42h,42h,42h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,42h,10h,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,10h,42h,00h,00h,00h
+        db 00h,00h,00h,00h,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,06h,06h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,08h,08h,08h,10h,00h,00h,00h,00h,10h,08h,08h,08h,00h,00h
+        db 00h,00h,10h,10h,00h,00h,00h,00h,00h,00h,00h,00h,10h,10h,10h,00h
 mario_jump:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,04h,04h,00h,00h,00h,00h,04h,04h,00h,00h,00h,00h
-        db 00h,00h,00h,04h,04h,00h,00h,00h,00h,00h,00h,04h,04h,00h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,03h,0Bh,0Bh,03h,03h,03h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,03h,0Bh,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,0Eh,0Eh,03h,03h,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
+        db 00h,00h,00h,10h,42h,42h,42h,42h,42h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,00h,42h,10h,42h,42h,42h,42h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,42h,42h,42h,42h,42h,42h,06h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,42h,42h,42h,42h,42h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,42h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,10h,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,42h,00h,00h
+        db 00h,00h,00h,00h,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h
+        db 00h,00h,00h,08h,06h,06h,06h,06h,06h,06h,06h,08h,00h,00h,00h,00h
+        db 00h,00h,10h,10h,08h,00h,00h,00h,00h,00h,08h,08h,10h,10h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
 goomba_walk:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,0Fh,0Fh,06h,06h,0Fh,0Fh,06h,06h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,0Fh,0Fh,06h,06h,0Fh,0Fh,06h,06h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,00h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
-        db 00h,00h,06h,06h,00h,00h,00h,00h,00h,00h,00h,00h,06h,06h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,10h,00h,00h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,0Dh,10h,00h,10h,0Dh,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,0Dh,0Dh,0Dh,10h,0Dh,0Dh,0Dh,10h,00h,00h,00h
+        db 00h,00h,00h,10h,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,10h,00h,00h
+        db 00h,00h,10h,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,10h,00h
+        db 00h,00h,10h,0Fh,0Fh,10h,0Dh,0Dh,10h,0Fh,0Fh,0Dh,0Dh,0Dh,10h,00h
+        db 00h,00h,10h,0Fh,10h,10h,0Dh,0Dh,10h,10h,0Fh,0Dh,0Dh,0Dh,10h,00h
+        db 00h,10h,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,10h
+        db 00h,10h,0Dh,10h,0Fh,10h,0Fh,10h,0Fh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,10h
+        db 00h,10h,05h,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,05h,10h
+        db 00h,00h,10h,05h,05h,05h,05h,05h,05h,05h,05h,05h,05h,10h,00h,00h
+        db 00h,00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h,00h
+        db 00h,00h,10h,0Eh,0Eh,10h,00h,00h,00h,00h,10h,0Eh,0Eh,10h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,00h,00h,00h,00h,10h,10h,10h,10h,00h,00h
 goomba_flat:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
@@ -4669,49 +4691,49 @@ goomba_flat:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h
-        db 00h,00h,06h,06h,0Fh,0Fh,06h,06h,06h,06h,0Fh,0Fh,06h,06h,00h,00h
-        db 00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h,00h
+        db 00h,10h,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,0Dh,10h,00h
+        db 10h,0Dh,0Fh,0Fh,10h,0Dh,0Dh,0Dh,0Dh,10h,0Fh,0Fh,0Dh,0Dh,0Dh,10h
+        db 10h,05h,05h,05h,05h,05h,05h,05h,05h,05h,05h,05h,05h,05h,05h,10h
+        db 00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h
 koopa_walk:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,02h,02h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,02h,02h,02h,02h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,02h,02h,02h,02h,02h,02h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,02h,02h,02h,02h,02h,02h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,02h,02h,0Eh,0Eh,0Eh,0Eh,02h,02h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,02h,02h,0Eh,0Eh,0Eh,0Eh,02h,02h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,02h,02h,02h,02h,02h,02h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,02h,02h,02h,02h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,00h,00h,00h,00h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,00h,00h,00h,00h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,10h,0Ah,0Ah,0Ah,0Ah,10h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,10h,0Fh,10h,0Ah,0Ah,10h,00h,00h,10h,10h,10h,10h,00h,00h,00h
+        db 00h,10h,10h,10h,0Ah,0Ah,10h,00h,10h,0Bh,03h,0Bh,03h,10h,00h,00h
+        db 00h,10h,0Ah,0Ah,0Ah,0Ah,10h,10h,03h,03h,10h,10h,03h,03h,10h,00h
+        db 00h,00h,10h,0Ah,0Ah,0Ah,10h,03h,0Bh,03h,03h,03h,0Bh,03h,03h,10h
+        db 00h,00h,00h,10h,0Ah,0Ah,10h,10h,03h,10h,10h,10h,03h,10h,10h,00h
+        db 00h,00h,00h,10h,0Ah,0Ah,10h,03h,0Bh,03h,03h,03h,0Bh,03h,03h,10h
+        db 00h,00h,00h,10h,0Ah,0Ah,10h,03h,03h,10h,10h,10h,03h,03h,10h,00h
+        db 00h,00h,00h,10h,0Ah,0Ah,10h,10h,03h,03h,03h,03h,03h,10h,10h,00h
+        db 00h,00h,00h,00h,10h,0Fh,0Fh,0Fh,10h,10h,10h,10h,10h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,0Ah,0Ah,10h,00h,00h,10h,0Ah,10h,00h,00h,00h
+        db 00h,00h,00h,10h,0Eh,0Eh,0Eh,10h,00h,00h,10h,0Eh,0Eh,10h,00h,00h
+        db 00h,00h,00h,10h,10h,10h,10h,10h,00h,00h,10h,10h,10h,10h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
 shell_sprite:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,02h,02h,02h,02h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h,00h,00h
-        db 00h,00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h,00h
-        db 00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h
-        db 00h,00h,02h,02h,02h,02h,0Eh,0Eh,0Eh,0Eh,02h,02h,02h,02h,00h,00h
-        db 00h,00h,02h,02h,02h,02h,0Eh,0Eh,0Eh,0Eh,02h,02h,02h,02h,00h,00h
-        db 00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h
-        db 00h,00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h,00h
-        db 00h,00h,00h,00h,02h,02h,02h,02h,02h,02h,02h,02h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,06h,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,10h,0Bh,03h,03h,0Bh,03h,03h,10h,10h,00h,00h,00h
+        db 00h,00h,10h,03h,0Bh,03h,03h,10h,10h,03h,03h,0Bh,03h,10h,00h,00h
+        db 00h,10h,03h,03h,03h,10h,10h,0Bh,03h,10h,10h,03h,03h,03h,10h,00h
+        db 00h,10h,03h,10h,10h,03h,03h,0Bh,03h,03h,03h,10h,10h,03h,10h,00h
+        db 10h,03h,03h,03h,03h,03h,03h,10h,10h,03h,03h,03h,03h,03h,03h,10h
+        db 10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h
+        db 10h,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,10h
+        db 00h,10h,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,0Fh,10h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
 mushroom_sprite:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
@@ -4749,100 +4771,101 @@ coin_sprite:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
 super_stand:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,00h,00h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,00h,00h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,00h,00h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,00h,00h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,03h,0Bh,0Bh,03h,03h,03h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,03h,0Bh,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,0Eh,0Eh,03h,03h,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
+        db 00h,00h,00h,10h,42h,42h,42h,42h,42h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,00h,42h,10h,42h,42h,42h,42h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,42h,42h,42h,42h,42h,42h,06h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,42h,42h,42h,42h,42h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,0Eh,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 00h,00h,42h,42h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,42h,42h,00h,00h
+        db 00h,00h,42h,42h,00h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,00h,42h,42h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,0Eh,0Eh,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,06h,06h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,08h,08h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,08h,08h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,10h,10h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,00h,00h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,00h,00h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,00h,00h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,00h,00h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,00h,00h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,06h,06h,06h,00h,00h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,10h,06h,06h,06h,10h,00h,00h,10h,06h,06h,06h,10h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,00h,00h,10h,10h,10h,10h,10h,00h,00h
 super_run:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,00h,00h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,04h,04h,00h,00h,00h,00h,04h,04h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,04h,04h,00h,00h,00h,00h,04h,04h,00h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,00h,00h,00h,00h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,00h,06h,06h,06h,00h,00h,00h,00h,06h,06h,06h,00h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,03h,0Bh,0Bh,03h,03h,03h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,03h,0Bh,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,0Eh,0Eh,03h,03h,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
+        db 00h,00h,00h,10h,42h,42h,42h,42h,42h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,00h,42h,10h,42h,42h,42h,42h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,42h,42h,42h,42h,42h,42h,06h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,42h,42h,42h,42h,42h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,0Eh,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 00h,00h,42h,42h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,42h,42h,00h,00h
+        db 00h,00h,42h,42h,00h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,00h,42h,42h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,0Eh,0Eh,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,06h,06h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,08h,08h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,08h,08h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,08h,08h,08h,08h,10h,10h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,08h,08h,08h,00h,00h,00h,00h,08h,08h,08h,00h,00h,00h
+        db 00h,00h,08h,08h,08h,00h,00h,00h,00h,00h,08h,08h,08h,00h,00h,00h
+        db 00h,00h,08h,08h,08h,00h,00h,00h,00h,00h,00h,08h,08h,08h,00h,00h
+        db 00h,08h,08h,08h,00h,00h,00h,00h,00h,00h,00h,08h,08h,08h,00h,00h
+        db 00h,08h,08h,08h,00h,00h,00h,00h,00h,00h,00h,00h,08h,08h,08h,00h
+        db 10h,06h,06h,06h,00h,00h,00h,00h,00h,00h,00h,00h,06h,06h,06h,10h
+        db 06h,06h,06h,10h,00h,00h,00h,00h,00h,00h,00h,00h,10h,06h,06h,06h
+        db 10h,10h,10h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,10h,10h,10h
 super_jump:
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,00h,10h,10h,10h,10h,10h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,03h,0Bh,0Bh,03h,03h,03h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,03h,0Bh,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,0Eh,0Eh,03h,03h,03h,03h,03h,03h,03h,03h,10h,00h,00h,00h
+        db 00h,00h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,10h,00h,00h
+        db 00h,00h,00h,10h,42h,42h,42h,42h,42h,06h,06h,06h,10h,00h,00h,00h
+        db 00h,00h,00h,42h,10h,42h,42h,42h,42h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,42h,42h,42h,42h,42h,42h,06h,10h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,42h,42h,42h,42h,42h,10h,00h,00h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,0Eh,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,0Eh,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h
+        db 00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h
+        db 00h,00h,42h,42h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,42h,42h,00h,00h
+        db 00h,00h,42h,42h,00h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,00h,42h,42h,00h,00h
+        db 00h,00h,00h,00h,10h,2Ah,2Ah,2Ah,2Ah,2Ah,2Ah,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,0Eh,0Eh,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,10h,06h,06h,06h,06h,06h,06h,10h,00h,00h,00h,00h
+        db 00h,00h,00h,00h,08h,08h,08h,08h,08h,08h,08h,08h,00h,00h,00h,00h
+        db 00h,00h,00h,08h,08h,08h,08h,08h,08h,08h,08h,08h,08h,00h,00h,00h
+        db 00h,00h,08h,08h,08h,08h,00h,00h,00h,00h,08h,08h,08h,08h,00h,00h
+        db 00h,08h,08h,08h,08h,00h,00h,00h,00h,00h,00h,08h,08h,08h,08h,00h
+        db 00h,08h,08h,08h,00h,00h,00h,00h,00h,00h,00h,00h,08h,08h,08h,00h
+        db 10h,06h,06h,06h,00h,00h,00h,00h,00h,00h,00h,00h,06h,06h,06h,10h
+        db 10h,06h,06h,10h,00h,00h,00h,00h,00h,00h,00h,00h,10h,06h,06h,10h
+        db 00h,10h,10h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,10h,10h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,04h,04h,04h,04h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,04h,04h,04h,04h,04h,04h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,0Eh,0Fh,0Fh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,0Eh,0Eh,0Eh,0Eh,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,0Eh,06h,06h,06h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,06h,06h,06h,06h,06h,06h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,04h,04h,00h,00h,00h,00h,04h,04h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,04h,04h,00h,00h,00h,00h,04h,04h,00h,00h,00h,00h
-        db 00h,00h,00h,04h,04h,00h,00h,00h,00h,00h,00h,04h,04h,00h,00h,00h
-        db 00h,00h,00h,04h,04h,00h,00h,00h,00h,00h,00h,04h,04h,00h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
-        db 00h,00h,06h,06h,06h,00h,00h,00h,00h,00h,00h,06h,06h,06h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
         db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h
-        db 00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h,00h      
